@@ -4,7 +4,7 @@ Launcher do Auto Potion PoE2 (é isto que vira o .exe).
 A cada abertura ele:
   1. garante que existe uma cópia do programa em %APPDATA%\\PoE2AutoPotion\\app (vem embutida no .exe);
   2. procura uma versão mais nova em "update_source" (link do GitHub raw OU uma pasta do seu PC);
-  3. se achar, valida (compila) e troca, guardando a anterior como .bak;
+  3. se achar, PERGUNTA se você quer atualizar; se sim, valida (compila) e troca, guardando a anterior como .bak;
   4. roda o programa. Se uma atualização quebrar ao abrir, volta sozinho para a versão anterior.
 
 Configuração/dados ficam em %APPDATA%\\PoE2AutoPotion (config.json, hud_template.npz,
@@ -20,6 +20,7 @@ import time
 import traceback
 import urllib.request
 
+LAUNCHER_API = 2  # sobe quando uma versão do script exigir um .exe novo (biblioteca nova)
 APP_NAME = "PoE2AutoPotion"
 SCRIPT_NAME = "poe2_autopotion_gui.py"
 # Preencha antes de gerar o .exe (ou edite depois em update_config.json):
@@ -37,11 +38,12 @@ UPDATE_CFG = os.path.join(DATA_DIR, "update_config.json")
 def _force_imports():
     """Nunca é chamada: serve só para o PyInstaller embutir tudo que o programa usa.
     Se uma atualização futura precisar de biblioteca nova, é preciso gerar o .exe de novo."""
-    import base64, collections, copy, ctypes, datetime, functools, glob, hashlib, itertools  # noqa
+    import base64, collections, copy, ctypes, ctypes.wintypes, datetime, functools, gc, glob, hashlib, itertools  # noqa
     import json, logging, math, pathlib, queue, random, re, shutil, ssl, struct, subprocess  # noqa
     import tempfile, threading, time, traceback, urllib.request, webbrowser, zlib  # noqa
-    import tkinter, tkinter.messagebox, tkinter.ttk  # noqa
+    import tkinter, tkinter.font, tkinter.messagebox, tkinter.ttk  # noqa
     import mss, mss.tools, numpy  # noqa
+    import pystray, PIL.Image, PIL.ImageDraw  # noqa
 
 
 def log(msg):
@@ -72,6 +74,42 @@ def write_atomic(path, text):
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     os.replace(tmp, path)
+
+
+def api_of(text):
+    m = re.search(r"^LAUNCHER_API\s*=\s*(\d+)", text or "", re.M)
+    return int(m.group(1)) if m else 1
+
+
+def vstr(v):
+    return ".".join(str(x) for x in v)
+
+
+def ask_yes_no(title, text):
+    try:
+        import tkinter
+        from tkinter import messagebox
+        r = tkinter.Tk()
+        r.withdraw()
+        r.attributes("-topmost", True)
+        ans = messagebox.askyesno(title, text, parent=r)
+        r.destroy()
+        return bool(ans)
+    except Exception:
+        return False
+
+
+def show_info(title, text):
+    try:
+        import tkinter
+        from tkinter import messagebox
+        r = tkinter.Tk()
+        r.withdraw()
+        r.attributes("-topmost", True)
+        messagebox.showinfo(title, text, parent=r)
+        r.destroy()
+    except Exception:
+        pass
 
 
 def version_of(text):
@@ -137,15 +175,26 @@ def prepare():
         remote = fetch_remote(src)
         if not remote:
             return None
-        rv = version_of(remote)
-        if rv <= version_of(cached) or ".".join(map(str, rv)) == cfg.get("skip_version"):
+        rv, lv = version_of(remote), version_of(cached)
+        if rv <= lv or vstr(rv) == cfg.get("skip_version"):
             return None
-        compile(remote, SCRIPT_NAME, "exec")  # valida a sintaxe antes de trocar
+        if api_of(remote) > LAUNCHER_API:
+            log(f"Versão {vstr(rv)} exige um .exe novo (build_exe.bat); não instalada.")
+            show_info("Atualização disponível",
+                      f"A versão {vstr(rv)} precisa de um executável novo.\n"
+                      "Rode o build_exe.bat de novo e substitua o .exe.")
+            return None
+        compile(remote, SCRIPT_NAME, "exec")  # valida a sintaxe antes de oferecer
+        if not ask_yes_no("Atualização disponível",
+                          f"Nova versão {vstr(rv)} disponível (atual {vstr(lv)}).\n\n"
+                          "Baixar e instalar agora?"):
+            log(f"Atualização para {vstr(rv)} adiada pelo usuário.")
+            return None
         if cached:
             write_atomic(BACKUP, cached)
         write_atomic(CACHED, remote)
-        log(f"Atualizado para {'.'.join(map(str, rv))}")
-        return ".".join(map(str, rv))
+        log(f"Atualizado para {vstr(rv)}")
+        return vstr(rv)
     except Exception as e:
         log(f"Falha ao checar atualização (segue com a versão atual): {e}")
         return None

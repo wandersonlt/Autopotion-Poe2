@@ -18,8 +18,8 @@ if not defined PY (
 )
 echo Usando: %PY%
 
-%PY% -m pip install --upgrade pyinstaller mss numpy || goto :erro
-%PY% -m PyInstaller --noconfirm --clean --onefile --noconsole --name PoE2AutoPotion --add-data "poe2_autopotion_gui.py;." --collect-submodules mss launcher.py || goto :erro
+%PY% -m pip install --upgrade pyinstaller mss numpy pystray pillow || goto :erro
+%PY% -m PyInstaller --noconfirm --clean --onefile --noconsole --name PoE2AutoPotion --add-data "poe2_autopotion_gui.py;." --collect-submodules mss --collect-submodules pystray launcher.py || goto :erro
 if not exist dist\PoE2AutoPotion.exe goto :erro
 
 echo.

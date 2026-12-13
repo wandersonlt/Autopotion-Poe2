@@ -1,26 +1,28 @@
 """
-Auto Potion PoE2 - com interface gráfica (leitura de tela, nada é injetado no jogo).
+Auto Potion PoE2 - interface gráfica (leitura de tela, nada é injetado no jogo).
 
-Instalação:   pip install mss numpy
-Execução:     python poe2_autopotion_gui.py
-
-Como funciona:
-  * Lê a altura do líquido nos orbes de vida (vermelho) e mana (azul) -> % direta, sem depender do valor máximo.
-  * Só aperta as teclas quando o PoE2 está em foco (pausa sozinho ao sair do jogo e volta ao entrar).
-  * Descobre sozinho em qual monitor o jogo está e escala os recortes se a resolução mudar.
-  * Na primeira execução tenta detectar os orbes automaticamente.
+Novidades da v1.2:
+  * HUD sobre a barra de título do jogo (modo janela): status, vida/mana e o último evento do log.
+  * Menus flutuantes (uma caixa separada para cada grupo de ajustes).
+  * Minimizar -> bandeja do sistema, com consumo mínimo de CPU/memória.
+  * Atualização com confirmação (também pelo menu Sistema).
 """
 import base64
 import copy
 import ctypes
+import gc
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
+import urllib.request
+from collections import deque
 from ctypes import wintypes
 from tkinter import messagebox, ttk
 
@@ -28,12 +30,15 @@ import mss
 import mss.tools
 import numpy as np
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
+LAUNCHER_API = 2  # versão mínima do .exe/launcher necessária para esta versão do script
 # Com o executável, o launcher define POE2AP_DATA (config e modelo do HUD sobrevivem às atualizações)
 DATA_DIR = os.environ.get("POE2AP_DATA") or os.path.dirname(os.path.abspath(__file__))
 os.makedirs(DATA_DIR, exist_ok=True)
 CFG_PATH = os.path.join(DATA_DIR, "config.json")
 TEMPLATE_PATH = os.path.join(DATA_DIR, "hud_template.npz")
+UPDATE_CFG_PATH = os.path.join(DATA_DIR, "update_config.json")
+SELF_PATH = os.path.abspath(__file__)
 
 # ROIs = [x1, y1, x2, y2] relativos ao canto do monitor, na resolução calib_res
 DEFAULT = {
@@ -49,6 +54,12 @@ DEFAULT = {
     "auto_start": False,            # ligar o bot ao abrir o programa
     "hud_check": True,              # só usar poções se os orbes/HUD estiverem visíveis (sem janelas por cima)
     "hud_corr_min": 0.6,            # semelhança mínima com o modelo do HUD (0 a 1)
+    "hud_overlay": True,            # HUD sobre a barra de título do jogo
+    "hud_show_log": True,           # mostrar o último evento do log no HUD
+    "hud_alpha": 92,                # opacidade do HUD (40 a 100)
+    "float_topmost": True,          # menus flutuantes sempre no topo
+    "min_to_tray": True,            # minimizar vai para a bandeja
+    "win_pos": {},                  # posição lembrada de cada menu flutuante
     "calib_res": [1920, 1080],
     "life": {"roi": [118, 865, 132, 1010], "full_rows": 132, "threshold": 85, "key": "1", "cooldown": 0.6},
     "mana": {"roi": [1795, 865, 1809, 1000], "full_rows": 124, "threshold": 50, "key": "2", "cooldown": 0.6},
@@ -82,6 +93,52 @@ def save_cfg(cfg):
             json.dump(cfg, f, indent=2)
     except Exception:
         pass
+
+
+def load_update_cfg():
+    cfg = {"update_source": "", "auto_update": True, "skip_version": ""}
+    try:
+        with open(UPDATE_CFG_PATH, "r", encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_update_cfg(cfg):
+    try:
+        with open(UPDATE_CFG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+    except Exception:
+        pass
+
+
+# ====================================================================== atualização
+def version_of(text):
+    m = re.search(r'^APP_VERSION\s*=\s*"([\d.]+)"', text or "", re.M)
+    return tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
+
+
+def api_of(text):
+    m = re.search(r"^LAUNCHER_API\s*=\s*(\d+)", text or "", re.M)
+    return int(m.group(1)) if m else 1
+
+
+def vstr(v):
+    return ".".join(str(x) for x in v)
+
+
+def fetch_remote_script(source):
+    """Baixa o script de um link http(s) (raw do GitHub) ou lê de uma pasta local."""
+    source = source.strip()
+    name = "poe2_autopotion_gui.py"
+    if source.lower().startswith("http"):
+        req = urllib.request.Request(source.rstrip("/") + "/" + name,
+                                     headers={"User-Agent": "PoE2AutoPotion", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return r.read().decode("utf-8")
+    with open(os.path.join(source, name), "r", encoding="utf-8") as f:
+        return f.read()
 
 
 # ====================================================================== leitura de pixels
@@ -159,7 +216,7 @@ def grab_roi(sct, mon, roi):
                               "width": x2 - x1, "height": y2 - y1}))
 
 
-# ====================================================================== visibilidade do HUD
+# ====================================================================== visibilidade do HUD do jogo
 # Trechos fixos do HUD (estátuas ao lado dos orbes), em coordenadas de 1920x1080.
 HUD_PATCH = {"life": [14, 885, 54, 1000], "mana": [1852, 900, 1892, 1000]}
 
@@ -239,6 +296,19 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("i", _I)]
 
 
+def setup_winapi():
+    """Tipos de retorno corretos para handles (HWND) nas chamadas usadas."""
+    try:
+        u = ctypes.windll.user32
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.WindowFromPoint.restype = wintypes.HWND
+        u.GetAncestor.restype = wintypes.HWND
+        u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        u.GetParent.restype = wintypes.HWND
+    except Exception:
+        pass
+
+
 def tap_key(key):
     sc = SCANCODES[key]
     user32 = ctypes.windll.user32
@@ -274,6 +344,27 @@ def window_center(hwnd):
     return (r.left + r.right) // 2, (r.top + r.bottom) // 2
 
 
+def game_geometry(hwnd):
+    """Posição da área cliente, altura da barra de título e escala de DPI da janela do jogo."""
+    u = ctypes.windll.user32
+    if not hwnd or not u.IsWindow(hwnd) or u.IsIconic(hwnd):
+        return None
+    cr, pt = wintypes.RECT(), wintypes.POINT(0, 0)
+    if not u.GetClientRect(hwnd, ctypes.byref(cr)) or not u.ClientToScreen(hwnd, ctypes.byref(pt)):
+        return None
+    try:
+        dpi = u.GetDpiForWindow(hwnd) or 96
+    except Exception:
+        dpi = 96
+    try:
+        cap = u.GetSystemMetricsForDpi(4, dpi)  # SM_CYCAPTION
+    except Exception:
+        cap = u.GetSystemMetrics(4)
+    style = u.GetWindowLongW(hwnd, -16)  # GWL_STYLE
+    return {"cx": pt.x, "cy": pt.y, "cw": cr.right - cr.left, "ch": cr.bottom - cr.top,
+            "scale": dpi / 96.0, "cap": cap or 23, "caption": (style & 0xC00000) == 0xC00000}
+
+
 def key_down(vk):
     return bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
 
@@ -286,6 +377,16 @@ def enable_dpi_awareness():
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
             pass
+
+
+def trim_memory():
+    """Devolve ao Windows a memória que não está em uso (reduz o 'working set')."""
+    try:
+        gc.collect()
+        h = ctypes.windll.kernel32.GetCurrentProcess()
+        ctypes.windll.psapi.EmptyWorkingSet(h)
+    except Exception:
+        pass
 
 
 # ====================================================================== bot (thread de fundo)
@@ -303,6 +404,8 @@ class Bot(threading.Thread):
         self.hwnd = 0
         self.cfg_changed = False
         self.templates = load_templates()
+        self.need_display = True   # a interface/HUD precisa das leituras mesmo sem o bot agir
+        self.idle_ms = 150
 
     def log(self, msg):
         self.logq.put(f"{time.strftime('%H:%M:%S')}  {msg}")
@@ -353,7 +456,7 @@ class Bot(threading.Thread):
     def run(self):
         below = {"life": 0, "mana": 0}
         last_use = {"life": 0.0, "mana": 0.0}
-        last_pick = last_hwnd = last_state_log = 0.0
+        last_pick = last_hwnd = 0.0
         zero_since = None
         hud_streak = 0
         hud_prev = True
@@ -368,6 +471,17 @@ class Bot(threading.Thread):
                         self.hwnd = find_game_hwnd(cfg["window_title"])
                         self.state["game_found"] = bool(self.hwnd)
                         last_hwnd = t
+
+                    fg = ctypes.windll.user32.GetForegroundWindow()
+                    focused = (not cfg["require_focus"]) or (bool(self.hwnd) and fg == self.hwnd)
+                    self.state["focused"] = focused
+
+                    # economia: só captura a tela se o bot vai agir ou se a interface/HUD precisa dos valores
+                    if not ((self.armed and focused) or self.need_display or self.req_detect.is_set()):
+                        below["life"] = below["mana"] = 0
+                        time.sleep(0.15)
+                        continue
+
                     if t - last_pick > 1.5:
                         mon_idx = self.pick_monitor(sct)
                         self.state["monitor"] = mon_idx
@@ -377,9 +491,6 @@ class Bot(threading.Thread):
                     if self.req_detect.is_set():
                         self.req_detect.clear()
                         self.do_detect(sct, mon)
-
-                    fg = ctypes.windll.user32.GetForegroundWindow()
-                    focused = (not cfg["require_focus"]) or (bool(self.hwnd) and fg == self.hwnd)
 
                     pct = {}
                     for kind in ("life", "mana"):
@@ -416,7 +527,7 @@ class Bot(threading.Thread):
                         warn = "Orbes não encontrados - use 'Auto-detectar orbes'" if t - zero_since > 3 else ""
                     else:
                         zero_since, warn = None, ""
-                    self.state.update(life=pct["life"], mana=pct["mana"], focused=focused, dead=dead, warn=warn, hud_ok=hud_ok)
+                    self.state.update(life=pct["life"], mana=pct["mana"], dead=dead, warn=warn, hud_ok=hud_ok)
 
                     for kind in ("life", "mana"):
                         c = cfg[kind]
@@ -430,7 +541,8 @@ class Bot(threading.Thread):
                             self.counts[kind] += 1
                             self.log(f"{'Vida' if kind == 'life' else 'Mana'} {pct[kind]:.0f}% < {c['threshold']}% -> tecla {c['key']}")
                     err_logged = False
-                    time.sleep((cfg["poll_ms"] if focused else cfg["idle_poll_ms"]) / 1000.0)
+                    active = self.armed and focused
+                    time.sleep((cfg["poll_ms"] if active else max(self.idle_ms, 50)) / 1000.0)
                 except Exception as e:  # não derruba o bot por um erro de captura
                     if not err_logged:
                         self.log(f"Erro na leitura: {e}")
@@ -438,19 +550,156 @@ class Bot(threading.Thread):
                     time.sleep(0.5)
 
 
+# ====================================================================== HUD sobre a barra de título do jogo
+class Overlay:
+    BG = "#1b1b1b"
+
+    def __init__(self, app):
+        self.app = app
+        self.win = None
+        self.geo = ""
+        self.shown = False
+        self.alpha = None
+        self.font = None
+
+    def ensure(self):
+        if self.win is not None:
+            return
+        w = tk.Toplevel(self.app.root)
+        w.withdraw()
+        w.overrideredirect(True)
+        w.attributes("-topmost", True)
+        w.configure(bg=self.BG)
+        self.dot = tk.Label(w, text="\u25CF", bg=self.BG, fg="#9e9e9e", font=("Segoe UI", 10))
+        self.dot.pack(side="left", padx=(6, 2))
+        self.txt = tk.Label(w, text="", bg=self.BG, fg="#eeeeee", font=("Segoe UI", 9), anchor="w")
+        self.txt.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.font = tkfont.Font(font=self.txt.cget("font"))
+        w.update_idletasks()
+        try:  # não rouba cliques nem foco: a barra de título continua funcionando
+            u = ctypes.windll.user32
+            wid = w.winfo_id()
+            h = u.GetParent(wid) or wid
+            ex = u.GetWindowLongW(h, -20)
+            u.SetWindowLongW(h, -20, ex | 0x80000 | 0x20 | 0x80 | 0x08000000)
+        except Exception:
+            pass
+        self.win = w
+
+    def hide(self):
+        if self.win is not None and self.shown:
+            self.win.withdraw()
+            self.shown = False
+
+    def destroy(self):
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+        self.win, self.shown = None, False
+
+    def game_visible(self, g):
+        """O jogo está à frente (foco) ou a barra de título dele não está coberta por outra janela?"""
+        hwnd = self.app.bot.hwnd
+        u = ctypes.windll.user32
+        if u.GetForegroundWindow() == hwnd:
+            return True
+        s = g["scale"]
+        if g["caption"]:
+            y = g["cy"] - g["cap"] + g["cap"] // 2
+            probes = [g["cx"] + int(60 * s), g["cx"] + g["cw"] - int(144 * s)]
+        else:
+            y = g["cy"] + 3
+            probes = [g["cx"] + 20]
+        for px in probes:
+            h = u.WindowFromPoint(wintypes.POINT(px, y))
+            if not h or u.GetAncestor(h, 2) != hwnd:  # GA_ROOT
+                return False
+        return True
+
+    def fit(self, text, px):
+        if self.font.measure(text) <= px:
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self.font.measure(text[:mid] + "\u2026") <= px:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo] + "\u2026"
+
+    def update(self):
+        cfg = self.app.cfg
+        if not cfg.get("hud_overlay", True):
+            self.hide()
+            return
+        g = game_geometry(self.app.bot.hwnd)
+        if not g or not self.game_visible(g):
+            self.hide()
+            return
+        s = g["scale"]
+        if g["caption"]:  # modo janela: fica sobre a barra de título, entre o nome e os botões
+            h, y = g["cap"], g["cy"] - g["cap"]
+            x, avail = g["cx"] + int(130 * s), g["cw"] - int(280 * s)
+        else:             # sem barra de título: faixa discreta no topo da janela
+            h, y = int(22 * s), g["cy"]
+            avail = min(g["cw"], int(700 * s))
+            x = g["cx"] + (g["cw"] - avail) // 2
+        if avail < int(160 * s):
+            self.hide()
+            return
+        w = min(avail, int(720 * s))
+        self.ensure()
+        geo = f"{w}x{h}+{x}+{y}"
+        if geo != self.geo:
+            self.win.geometry(geo)
+            self.geo = geo
+        alpha = max(40, min(100, int(cfg.get("hud_alpha", 92))))
+        if alpha != self.alpha:
+            self.win.attributes("-alpha", alpha / 100.0)
+            self.alpha = alpha
+        _long, short, color = self.app.status_info()
+        st = self.app.bot.state
+        text = f"{short} | HP {st['life']:.0f}%  MP {st['mana']:.0f}%"
+        if cfg.get("hud_show_log", True) and self.app.last_log:
+            text += f" | {self.app.last_log}"
+        self.dot.config(fg=color)
+        self.txt.config(text=self.fit(text, w - 34))
+        if not self.shown:
+            self.win.deiconify()
+            self.win.attributes("-topmost", True)
+            self.shown = True
+
+
 # ====================================================================== interface
+MENUS = [("pocoes", "Poções"), ("auto", "Automação"), ("perf", "Desempenho"), ("hud", "HUD e janelas"),
+         ("calib", "Calibração"), ("log", "Log"), ("sys", "Sistema / atualização")]
+
+
 class App:
     def __init__(self, root):
         self.root = root
         self.cfg = load_cfg()
         first_run = not os.path.exists(CFG_PATH)
         self.bot = Bot(self.cfg)
+        self.overlay = Overlay(self)
         self.loading = True
         self.dirty = False
         self.prev_toggle = False
         self.tick = 0
         self.v = {}
+        self.floats = {}
         self.preview_img = None
+        self.log_lines = deque(maxlen=300)
+        self.last_log = ""
+        self.logbox = None
+        self.tray = None
+        self.in_tray = False
+        self.tray_q = queue.Queue()
+        self.upd_q = queue.Queue()
+        self.last_trim = time.time()
 
         root.title(f"Auto Potion PoE2 v{APP_VERSION}")
         root.resizable(False, False)
@@ -459,7 +708,8 @@ class App:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        self.build()
+        self.make_vars()
+        self.build_main()
         self.load_vars()
         self.loading = False
         self.bot.start()
@@ -468,15 +718,89 @@ class App:
             root.after(1500, self.bot.req_detect.set)
         if self.cfg.get("auto_start"):
             self.set_armed(True)
+        root.bind("<Unmap>", self.on_unmap)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
-        root.after(50, self.on_tick)
+        root.after(60, self.on_tick)
 
-    # ---------------------------------------------------------------- construção
-    def build(self):
+    # ---------------------------------------------------------------- variáveis
+    def make_vars(self):
+        v = self.v
+        for kind in ("life", "mana"):
+            v[f"{kind}_thr"] = tk.IntVar()
+            v[f"{kind}_key"] = tk.StringVar()
+            v[f"{kind}_cd"] = tk.StringVar()
+        for name in ("focus", "hud", "auto_start", "topmost", "ov", "ovlog", "float", "tray", "upd_auto"):
+            v[name] = tk.BooleanVar()
+        for name in ("monitor", "toggle", "poll", "idle", "confirm", "upd_src"):
+            v[name] = tk.StringVar()
+        v["alpha"] = tk.IntVar()
+
+    def load_vars(self):
+        c, v = self.cfg, self.v
+        self.loading = True
+        for kind in ("life", "mana"):
+            v[f"{kind}_thr"].set(c[kind]["threshold"])
+            v[f"{kind}_key"].set(c[kind]["key"])
+            v[f"{kind}_cd"].set(str(c[kind]["cooldown"]))
+        v["focus"].set(c["require_focus"])
+        v["hud"].set(c.get("hud_check", True))
+        v["auto_start"].set(c["auto_start"])
+        v["topmost"].set(c["topmost"])
+        v["ov"].set(c.get("hud_overlay", True))
+        v["ovlog"].set(c.get("hud_show_log", True))
+        v["float"].set(c.get("float_topmost", True))
+        v["tray"].set(c.get("min_to_tray", True))
+        v["alpha"].set(c.get("hud_alpha", 92))
+        v["monitor"].set("Automático (onde o jogo está)" if c["monitor"] == "auto" else str(c["monitor"]))
+        v["toggle"].set(c["toggle_key"])
+        v["poll"].set(str(c["poll_ms"]))
+        v["idle"].set(str(c["idle_poll_ms"]))
+        v["confirm"].set(str(c["confirm_reads"]))
+        u = load_update_cfg()
+        v["upd_auto"].set(bool(u.get("auto_update", True)))
+        v["upd_src"].set(u.get("update_source", ""))
+        self.root.attributes("-topmost", bool(c["topmost"]))
+        self.loading = False
+
+    def sync(self, *_):
+        if self.loading:
+            return
+        c, v = self.cfg, self.v
+        try:
+            for kind in ("life", "mana"):
+                c[kind]["threshold"] = int(v[f"{kind}_thr"].get())
+                c[kind]["key"] = v[f"{kind}_key"].get() or c[kind]["key"]
+                c[kind]["cooldown"] = max(0.1, float(v[f"{kind}_cd"].get().replace(",", ".")))
+            c["require_focus"] = bool(v["focus"].get())
+            c["hud_check"] = bool(v["hud"].get())
+            c["auto_start"] = bool(v["auto_start"].get())
+            c["topmost"] = bool(v["topmost"].get())
+            c["hud_overlay"] = bool(v["ov"].get())
+            c["hud_show_log"] = bool(v["ovlog"].get())
+            c["float_topmost"] = bool(v["float"].get())
+            c["min_to_tray"] = bool(v["tray"].get())
+            c["hud_alpha"] = int(v["alpha"].get())
+            m = v["monitor"].get()
+            c["monitor"] = "auto" if m.startswith("Auto") else int(m)
+            c["toggle_key"] = v["toggle"].get() if v["toggle"].get() in FKEYS else "F8"
+            c["poll_ms"] = max(5, int(float(v["poll"].get())))
+            c["idle_poll_ms"] = max(50, int(float(v["idle"].get())))
+            c["confirm_reads"] = max(1, int(float(v["confirm"].get())))
+        except (ValueError, tk.TclError):
+            return
+        self.root.attributes("-topmost", c["topmost"])
+        for w in self.floats.values():
+            try:
+                w.attributes("-topmost", bool(c["float_topmost"]))
+            except tk.TclError:
+                pass
+        self.dirty = True
+
+    # ---------------------------------------------------------------- janela principal
+    def build_main(self):
         pad = {"padx": 8, "pady": 4}
         main = ttk.Frame(self.root, padding=8)
         main.grid()
-
         self.btn = tk.Button(main, text="LIGAR", font=("Segoe UI", 14, "bold"), width=22, height=2,
                              bg="#2e7d32", fg="white", activebackground="#388e3c", command=self.toggle)
         self.btn.grid(row=0, column=0, columnspan=2, **pad)
@@ -496,117 +820,159 @@ class App:
         self.counter = ttk.Label(meters, text="Poções usadas: vida 0 | mana 0")
         self.counter.grid(row=2, column=0, columnspan=3, pady=(0, 4))
 
-        pots = ttk.LabelFrame(main, text="Poções")
-        pots.grid(row=3, column=0, columnspan=2, sticky="ew", **pad)
-        ttk.Label(pots, text="Usar abaixo de (%)").grid(row=0, column=1)
-        ttk.Label(pots, text="Tecla").grid(row=0, column=2)
-        ttk.Label(pots, text="Intervalo (s)").grid(row=0, column=3)
+        menus = ttk.LabelFrame(main, text="Menus (abrem em caixas flutuantes)")
+        menus.grid(row=3, column=0, columnspan=2, sticky="ew", **pad)
+        for i, (key, name) in enumerate(MENUS):
+            ttk.Button(menus, text=name, width=20, command=lambda k=key: self.toggle_menu(k)).grid(
+                row=i // 2, column=i % 2, padx=4, pady=3)
+        ttk.Label(main, text="Minimizar = vai para a bandeja (menor consumo).", foreground="#666").grid(
+            row=4, column=0, columnspan=2)
+
+    # ---------------------------------------------------------------- menus flutuantes
+    def toggle_menu(self, key):
+        w = self.floats.get(key)
+        if w is not None and w.winfo_exists():
+            self.close_menu(key)
+        else:
+            self.open_menu(key)
+
+    def open_menu(self, key):
+        title = dict(MENUS)[key]
+        w = tk.Toplevel(self.root)
+        w.title(f"{title} - Auto Potion")
+        w.resizable(False, False)
+        if self.cfg.get("float_topmost", True):
+            w.attributes("-topmost", True)
+        frame = ttk.Frame(w, padding=10)
+        frame.pack()
+        getattr(self, f"menu_{key}")(frame)
+        w.update_idletasks()
+        pos = self.cfg["win_pos"].get(key)
+        if pos:
+            x = max(0, min(int(pos[0]), self.root.winfo_screenwidth() - 120))
+            y = max(0, min(int(pos[1]), self.root.winfo_screenheight() - 80))
+        else:
+            n = sum(1 for k2, w2 in self.floats.items() if k2 != key and w2.winfo_exists())
+            x = self.root.winfo_x() + self.root.winfo_width() + 12 + n * 26
+            y = self.root.winfo_y() + n * 34
+        w.geometry(f"+{x}+{y}")
+        w.protocol("WM_DELETE_WINDOW", lambda k=key: self.close_menu(k))
+        self.floats[key] = w
+
+    def close_menu(self, key):
+        w = self.floats.pop(key, None)
+        if w is None:
+            return
+        try:
+            self.cfg["win_pos"][key] = [w.winfo_x(), w.winfo_y()]
+            self.dirty = True
+            w.destroy()
+        except tk.TclError:
+            pass
+        if key == "log":
+            self.logbox = None
+
+    def grid_pad(self, widget, row, col, **kw):
+        widget.grid(row=row, column=col, padx=6, pady=4, **kw)
+
+    def menu_pocoes(self, f):
+        for c, t in enumerate(("", "Usar abaixo de (%)", "Tecla", "Intervalo (s)")):
+            ttk.Label(f, text=t).grid(row=0, column=c)
         for r, (kind, name) in enumerate((("life", "Vida"), ("mana", "Mana")), 1):
-            ttk.Label(pots, text=name).grid(row=r, column=0, **pad)
-            self.v[f"{kind}_thr"] = tk.IntVar()
-            tk.Scale(pots, from_=1, to=99, orient="horizontal", length=170, variable=self.v[f"{kind}_thr"],
-                     command=lambda _v: self.sync()).grid(row=r, column=1, **pad)
-            self.v[f"{kind}_key"] = tk.StringVar()
-            cb = ttk.Combobox(pots, width=3, state="readonly", values=list(SCANCODES), textvariable=self.v[f"{kind}_key"])
-            cb.grid(row=r, column=2, **pad)
+            ttk.Label(f, text=name).grid(row=r, column=0, padx=6, pady=4)
+            sc = tk.Scale(f, from_=1, to=99, orient="horizontal", length=170, variable=self.v[f"{kind}_thr"],
+                          command=lambda _v: self.sync())
+            self.grid_pad(sc, r, 1)
+            cb = ttk.Combobox(f, width=3, state="readonly", values=list(SCANCODES), textvariable=self.v[f"{kind}_key"])
+            self.grid_pad(cb, r, 2)
             cb.bind("<<ComboboxSelected>>", lambda _e: self.sync())
-            self.v[f"{kind}_cd"] = tk.StringVar()
-            sp = ttk.Spinbox(pots, from_=0.2, to=5.0, increment=0.1, width=5, textvariable=self.v[f"{kind}_cd"],
+            sp = ttk.Spinbox(f, from_=0.2, to=5.0, increment=0.1, width=5, textvariable=self.v[f"{kind}_cd"],
                              command=self.sync)
-            sp.grid(row=r, column=3, **pad)
+            self.grid_pad(sp, r, 3)
             sp.bind("<KeyRelease>", lambda _e: self.sync())
 
-        auto = ttk.LabelFrame(main, text="Automação")
-        auto.grid(row=4, column=0, columnspan=2, sticky="ew", **pad)
-        self.v["focus"] = tk.BooleanVar()
-        self.v["topmost"] = tk.BooleanVar()
-        self.v["auto_start"] = tk.BooleanVar()
-        self.v["hud"] = tk.BooleanVar()
-        for r, (key, text) in enumerate((("focus", "Só agir com o PoE2 em foco (recomendado)"),
-                                         ("hud", "Pausar se os orbes não estiverem visíveis (janelas abertas)"),
-                                         ("auto_start", "Ligar o bot ao abrir o programa"),
-                                         ("topmost", "Manter esta janela sempre no topo"))):
-            ttk.Checkbutton(auto, text=text, variable=self.v[key], command=self.sync).grid(
-                row=r, column=0, columnspan=4, sticky="w", **pad)
-        ttk.Label(auto, text="Monitor do jogo").grid(row=4, column=0, sticky="w", **pad)
-        self.v["monitor"] = tk.StringVar()
-        mcb = ttk.Combobox(auto, width=22, state="readonly", textvariable=self.v["monitor"],
+    def menu_auto(self, f):
+        for r, (key, text) in enumerate((
+                ("focus", "Só agir com o PoE2 em foco (recomendado)"),
+                ("hud", "Pausar se os orbes não estiverem visíveis (janelas abertas)"),
+                ("auto_start", "Ligar o bot ao abrir o programa"),
+                ("topmost", "Manter a janela principal sempre no topo"))):
+            ttk.Checkbutton(f, text=text, variable=self.v[key], command=self.sync).grid(
+                row=r, column=0, columnspan=2, sticky="w", padx=6, pady=3)
+        ttk.Label(f, text="Monitor do jogo").grid(row=4, column=0, sticky="w", padx=6, pady=4)
+        mcb = ttk.Combobox(f, width=26, state="readonly", textvariable=self.v["monitor"],
                            values=["Automático (onde o jogo está)", "1", "2", "3", "4"])
-        mcb.grid(row=4, column=1, columnspan=3, sticky="w", **pad)
+        mcb.grid(row=4, column=1, sticky="w", padx=6)
         mcb.bind("<<ComboboxSelected>>", lambda _e: self.sync())
-        ttk.Label(auto, text="Tecla liga/desliga").grid(row=5, column=0, sticky="w", **pad)
-        self.v["toggle"] = tk.StringVar()
-        tcb = ttk.Combobox(auto, width=5, state="readonly", textvariable=self.v["toggle"], values=list(FKEYS))
-        tcb.grid(row=5, column=1, sticky="w", **pad)
+        ttk.Label(f, text="Tecla liga/desliga").grid(row=5, column=0, sticky="w", padx=6, pady=4)
+        tcb = ttk.Combobox(f, width=6, state="readonly", textvariable=self.v["toggle"], values=list(FKEYS))
+        tcb.grid(row=5, column=1, sticky="w", padx=6)
         tcb.bind("<<ComboboxSelected>>", lambda _e: self.sync())
 
-        perf = ttk.LabelFrame(main, text="Desempenho")
-        perf.grid(row=5, column=0, columnspan=2, sticky="ew", **pad)
-        ttk.Label(perf, text="Leitura (ms)").grid(row=0, column=0, **pad)
-        self.v["poll"] = tk.StringVar()
-        p1 = ttk.Spinbox(perf, from_=5, to=100, increment=5, width=5, textvariable=self.v["poll"], command=self.sync)
-        p1.grid(row=0, column=1, **pad)
-        p1.bind("<KeyRelease>", lambda _e: self.sync())
-        ttk.Label(perf, text="Confirmações").grid(row=0, column=2, **pad)
-        self.v["confirm"] = tk.StringVar()
-        p2 = ttk.Spinbox(perf, from_=1, to=5, increment=1, width=4, textvariable=self.v["confirm"], command=self.sync)
-        p2.grid(row=0, column=3, **pad)
-        p2.bind("<KeyRelease>", lambda _e: self.sync())
+    def menu_perf(self, f):
+        rows = (("Leitura com o jogo em foco (ms)", "poll", 5, 100, 5),
+                ("Leitura em segundo plano (ms)", "idle", 50, 1000, 50),
+                ("Confirmações antes de apertar", "confirm", 1, 5, 1))
+        for r, (text, key, lo, hi, inc) in enumerate(rows):
+            ttk.Label(f, text=text).grid(row=r, column=0, sticky="w", padx=6, pady=4)
+            sp = ttk.Spinbox(f, from_=lo, to=hi, increment=inc, width=6, textvariable=self.v[key], command=self.sync)
+            sp.grid(row=r, column=1, padx=6)
+            sp.bind("<KeyRelease>", lambda _e: self.sync())
+        ttk.Label(f, text="Dica: valores menores reagem mais rápido; maiores gastam menos CPU.\n"
+                          "Fora do jogo e sem HUD/janelas abertas o programa nem captura a tela.",
+                  foreground="#666").grid(row=3, column=0, columnspan=2, padx=6, pady=(6, 0), sticky="w")
 
-        bt = ttk.Frame(main)
-        bt.grid(row=6, column=0, columnspan=2, **pad)
-        ttk.Button(bt, text="Auto-detectar orbes", command=self.detect).grid(row=0, column=0, padx=3)
-        ttk.Button(bt, text="Pré-visualizar", command=self.preview).grid(row=0, column=1, padx=3)
-        ttk.Button(bt, text="Restaurar padrões", command=self.reset).grid(row=0, column=2, padx=3)
-        ttk.Button(bt, text="Reiniciar / atualizar", command=self.restart_app).grid(row=0, column=3, padx=3)
-        ttk.Label(main, text="Dica: para a detecção mais precisa, use com vida e mana cheias.",
-                  foreground="#666").grid(row=7, column=0, columnspan=2)
+    def menu_hud(self, f):
+        for r, (key, text) in enumerate((
+                ("ov", "Mostrar HUD sobre a barra de título do jogo (modo janela)"),
+                ("ovlog", "Mostrar o último evento do log no HUD"),
+                ("float", "Manter as caixas de menu sempre no topo"),
+                ("tray", "Minimizar envia para a bandeja do sistema"))):
+            ttk.Checkbutton(f, text=text, variable=self.v[key], command=self.sync).grid(
+                row=r, column=0, columnspan=2, sticky="w", padx=6, pady=3)
+        ttk.Label(f, text="Opacidade do HUD (%)").grid(row=4, column=0, sticky="w", padx=6, pady=4)
+        tk.Scale(f, from_=40, to=100, orient="horizontal", length=160, variable=self.v["alpha"],
+                 command=lambda _v: self.sync()).grid(row=4, column=1, padx=6)
+        ttk.Label(f, text="Com caixas abertas, minimizar mantém a janela na barra de tarefas.",
+                  foreground="#666").grid(row=5, column=0, columnspan=2, padx=6, pady=(6, 0), sticky="w")
 
-        self.logbox = tk.Text(main, height=8, width=58, state="disabled", bg="#1b1b1b", fg="#ddd",
-                              font=("Consolas", 9))
-        self.logbox.grid(row=8, column=0, columnspan=2, **pad)
+    def menu_calib(self, f):
+        ttk.Button(f, text="Auto-detectar orbes", width=28, command=self.detect).grid(row=0, column=0, padx=6, pady=4)
+        ttk.Button(f, text="Pré-visualizar recortes", width=28, command=self.preview).grid(row=1, column=0, padx=6, pady=4)
+        ttk.Button(f, text="Restaurar padrões", width=28, command=self.reset).grid(row=2, column=0, padx=6, pady=4)
+        ttk.Label(f, text="Para a detecção mais precisa, use com vida e mana cheias\n"
+                          "e sem janelas abertas por cima do HUD do jogo.",
+                  foreground="#666").grid(row=3, column=0, padx=6, pady=(6, 0))
 
-    # ---------------------------------------------------------------- config <-> interface
-    def load_vars(self):
-        c = self.cfg
-        self.loading = True
-        for kind in ("life", "mana"):
-            self.v[f"{kind}_thr"].set(c[kind]["threshold"])
-            self.v[f"{kind}_key"].set(c[kind]["key"])
-            self.v[f"{kind}_cd"].set(str(c[kind]["cooldown"]))
-        self.v["focus"].set(c["require_focus"])
-        self.v["topmost"].set(c["topmost"])
-        self.v["hud"].set(c.get("hud_check", True))
-        self.v["auto_start"].set(c["auto_start"])
-        self.v["monitor"].set("Automático (onde o jogo está)" if c["monitor"] == "auto" else str(c["monitor"]))
-        self.v["toggle"].set(c["toggle_key"])
-        self.v["poll"].set(str(c["poll_ms"]))
-        self.v["confirm"].set(str(c["confirm_reads"]))
-        self.root.attributes("-topmost", bool(c["topmost"]))
-        self.loading = False
+    def menu_log(self, f):
+        box = tk.Text(f, height=14, width=70, state="disabled", bg="#1b1b1b", fg="#ddd", font=("Consolas", 9))
+        sb = ttk.Scrollbar(f, command=box.yview)
+        box.config(yscrollcommand=sb.set)
+        box.grid(row=0, column=0)
+        sb.grid(row=0, column=1, sticky="ns")
+        ttk.Button(f, text="Limpar", command=self.clear_log).grid(row=1, column=0, sticky="e", pady=(6, 0))
+        self.logbox = box
+        box.config(state="normal")
+        box.insert("end", "\n".join(self.log_lines) + ("\n" if self.log_lines else ""))
+        box.see("end")
+        box.config(state="disabled")
 
-    def sync(self, *_):
-        if self.loading:
-            return
-        c, v = self.cfg, self.v
-        try:
-            for kind in ("life", "mana"):
-                c[kind]["threshold"] = int(v[f"{kind}_thr"].get())
-                c[kind]["key"] = v[f"{kind}_key"].get() or c[kind]["key"]
-                c[kind]["cooldown"] = max(0.1, float(v[f"{kind}_cd"].get().replace(",", ".")))
-            c["require_focus"] = bool(v["focus"].get())
-            c["topmost"] = bool(v["topmost"].get())
-            c["hud_check"] = bool(v["hud"].get())
-            c["auto_start"] = bool(v["auto_start"].get())
-            m = v["monitor"].get()
-            c["monitor"] = "auto" if m.startswith("Auto") else int(m)
-            c["toggle_key"] = v["toggle"].get() if v["toggle"].get() in FKEYS else "F8"
-            c["poll_ms"] = max(5, int(float(v["poll"].get())))
-            c["confirm_reads"] = max(1, int(float(v["confirm"].get())))
-        except (ValueError, tk.TclError):
-            return
-        self.root.attributes("-topmost", c["topmost"])
-        self.dirty = True
+    def menu_sys(self, f):
+        ttk.Label(f, text=f"Versão instalada: {APP_VERSION}", font=("Segoe UI", 10, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=6, pady=4)
+        ttk.Button(f, text="Verificar atualizações agora", command=self.check_updates).grid(
+            row=1, column=0, columnspan=2, sticky="w", padx=6, pady=4)
+        ttk.Checkbutton(f, text="Verificar atualizações ao iniciar (pede confirmação)", variable=self.v["upd_auto"],
+                        command=self.save_upd).grid(row=2, column=0, columnspan=2, sticky="w", padx=6, pady=3)
+        ttk.Label(f, text="Fonte das atualizações\n(link raw do GitHub ou pasta)").grid(row=3, column=0, sticky="w", padx=6)
+        e = ttk.Entry(f, width=48, textvariable=self.v["upd_src"])
+        e.grid(row=3, column=1, padx=6, pady=4)
+        e.bind("<FocusOut>", lambda _e: self.save_upd())
+        e.bind("<Return>", lambda _e: self.save_upd())
+        bt = ttk.Frame(f)
+        bt.grid(row=4, column=0, columnspan=2, pady=(8, 0))
+        ttk.Button(bt, text="Reiniciar programa", command=self.restart_app).grid(row=0, column=0, padx=4)
+        ttk.Button(bt, text="Abrir pasta de dados", command=self.open_data).grid(row=0, column=1, padx=4)
 
     # ---------------------------------------------------------------- ações
     def set_armed(self, on):
@@ -616,6 +982,7 @@ class App:
         else:
             self.btn.config(text="LIGAR", bg="#2e7d32", activebackground="#388e3c")
         self.bot.log("Bot LIGADO" if on else "Bot DESLIGADO")
+        self.refresh_tray()
 
     def toggle(self):
         self.set_armed(not self.bot.armed)
@@ -630,6 +997,20 @@ class App:
         self.load_vars()
         self.dirty = True
         self.bot.log("Padrões restaurados (use 'Auto-detectar orbes' se os recortes não baterem).")
+
+    def clear_log(self):
+        self.log_lines.clear()
+        self.last_log = ""
+        if self.logbox is not None:
+            self.logbox.config(state="normal")
+            self.logbox.delete("1.0", "end")
+            self.logbox.config(state="disabled")
+
+    def open_data(self):
+        try:
+            os.startfile(DATA_DIR)  # type: ignore[attr-defined]
+        except Exception as e:
+            self.bot.log(f"Não consegui abrir a pasta: {e}")
 
     def preview(self):
         try:
@@ -655,21 +1036,163 @@ class App:
         except Exception as e:
             self.bot.log(f"Erro na pré-visualização: {e}")
 
+    # ---------------------------------------------------------------- atualização (com confirmação)
+    def save_upd(self):
+        if self.loading:
+            return
+        u = load_update_cfg()
+        u["auto_update"] = bool(self.v["upd_auto"].get())
+        u["update_source"] = self.v["upd_src"].get().strip()
+        save_update_cfg(u)
+
+    def check_updates(self):
+        src = (self.v["upd_src"].get() or load_update_cfg().get("update_source", "")).strip()
+        if not src:
+            messagebox.showinfo("Atualização", "Preencha a fonte das atualizações (link raw do GitHub ou pasta).")
+            return
+        self.save_upd()
+        self.bot.log("Procurando atualizações...")
+
+        def worker():
+            try:
+                self.upd_q.put(("ok", fetch_remote_script(src)))
+            except Exception as e:
+                self.upd_q.put(("err", str(e)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def handle_update_result(self, kind, payload):
+        if kind == "err":
+            self.bot.log(f"Falha ao procurar atualização: {payload}")
+            messagebox.showwarning("Atualização", f"Não consegui verificar atualizações:\n{payload}")
+            return
+        remote, cur, new = payload, version_of(open(SELF_PATH, encoding="utf-8").read()), version_of(payload)
+        if new <= cur:
+            self.bot.log(f"Já está na versão mais recente ({vstr(cur)}).")
+            messagebox.showinfo("Atualização", f"Você já está na versão mais recente ({vstr(cur)}).")
+            return
+        if api_of(remote) > LAUNCHER_API:
+            messagebox.showinfo("Atualização", f"A versão {vstr(new)} precisa de um executável novo.\n"
+                                               "Rode o build_exe.bat de novo e substitua o .exe.")
+            return
+        if not messagebox.askyesno("Atualização disponível",
+                                   f"Nova versão {vstr(new)} disponível (atual {vstr(cur)}).\n\n"
+                                   "Baixar e instalar agora? O programa vai reiniciar."):
+            self.bot.log("Atualização adiada.")
+            return
+        try:
+            compile(remote, "poe2_autopotion_gui.py", "exec")
+            with open(SELF_PATH, "r", encoding="utf-8") as f:
+                old = f.read()
+            with open(SELF_PATH + ".bak", "w", encoding="utf-8", newline="\n") as f:
+                f.write(old)
+            with open(SELF_PATH + ".tmp", "w", encoding="utf-8", newline="\n") as f:
+                f.write(remote)
+            os.replace(SELF_PATH + ".tmp", SELF_PATH)
+        except Exception as e:
+            self.bot.log(f"Erro ao instalar a atualização: {e}")
+            messagebox.showerror("Atualização", f"Não consegui instalar:\n{e}")
+            return
+        self.bot.log(f"Atualizado para {vstr(new)}. Reiniciando...")
+        self.restart_app()
+
     def restart_app(self):
-        """Fecha e abre de novo; o launcher (executável) baixa a atualização ao iniciar."""
+        """Fecha e abre de novo (o launcher confere atualizações ao iniciar)."""
         env = dict(os.environ, POE2AP_RESTART="1", PYINSTALLER_RESET_ENVIRONMENT="1")
         args = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable] + sys.argv
-        self.bot.armed = False
-        self.bot.stop_ev.set()
-        save_cfg(self.cfg)
         try:
             subprocess.Popen(args, env=env, close_fds=True)
         except Exception as e:
             self.bot.log(f"Não consegui reiniciar: {e}")
             return
-        self.root.destroy()
+        self.shutdown()
 
-    # ---------------------------------------------------------------- laço da interface
+    # ---------------------------------------------------------------- bandeja do sistema
+    def make_icon(self, color):
+        from PIL import Image, ImageDraw
+        im = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+        d.ellipse((4, 4, 60, 60), fill=color, outline=(255, 255, 255, 255), width=3)
+        return im
+
+    def tray_color(self):
+        return (67, 160, 71, 255) if self.bot.armed else (158, 158, 158, 255)
+
+    def refresh_tray(self):
+        if self.tray is None:
+            return
+        try:
+            self.tray.icon = self.make_icon(self.tray_color())
+            self.tray.title = f"Auto Potion PoE2 - {'LIGADO' if self.bot.armed else 'desligado'}"
+        except Exception:
+            pass
+
+    def on_unmap(self, e):
+        if e.widget is self.root:
+            self.root.after(200, self.check_minimized)
+
+    def check_minimized(self):
+        if self.in_tray or self.root.state() != "iconic" or not self.cfg.get("min_to_tray", True):
+            return
+        if any(w.winfo_exists() for w in self.floats.values()):
+            return  # caixas flutuantes abertas: fica na barra de tarefas
+        self.to_tray()
+
+    def to_tray(self):
+        try:
+            import pystray
+            q = self.tray_q
+            menu = pystray.Menu(
+                pystray.MenuItem("Abrir", lambda i, it: q.put("open"), default=True),
+                pystray.MenuItem(lambda it: "Desligar bot" if self.bot.armed else "Ligar bot",
+                                 lambda i, it: q.put("toggle")),
+                pystray.MenuItem("Sair", lambda i, it: q.put("quit")))
+            self.tray = pystray.Icon("PoE2AutoPotion", self.make_icon(self.tray_color()),
+                                     f"Auto Potion PoE2 - {'LIGADO' if self.bot.armed else 'desligado'}", menu)
+            self.tray.run_detached()
+        except Exception as e:
+            self.tray = None
+            self.bot.log(f"Bandeja indisponível ({e}); fica minimizado na barra de tarefas.")
+            return
+        self.root.withdraw()
+        self.in_tray = True
+        self.bot.log("Na bandeja do sistema (consumo mínimo).")
+        self.root.after(1500, trim_memory)
+
+    def from_tray(self):
+        if self.tray is not None:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
+            self.tray = None
+        self.in_tray = False
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------------- status / laço da interface
+    def status_info(self):
+        """(texto longo, texto curto para o HUD, cor)"""
+        st, cfg = self.bot.state, self.cfg
+        if not self.bot.armed:
+            return "Desligado", "DESLIGADO", "#9e9e9e"
+        if st["warn"]:
+            return st["warn"], "ORBES?", "#ef5350"
+        if not st["game_found"] and cfg["require_focus"]:
+            return "Ligado - PoE2 não encontrado", "SEM JOGO", "#ffb300"
+        if not st["focused"]:
+            return "Ligado - aguardando o PoE2 em foco", "AGUARDANDO", "#ffb300"
+        if not st["hud_ok"]:
+            return "HUD oculto (janela aberta) - pausado", "PAUSADO (janela)", "#ffb300"
+        if st["dead"]:
+            return "Personagem morto - pausado", "MORTO", "#ffb300"
+        return "ATIVO - monitorando", "ATIVO", "#43a047"
+
     def draw_meter(self, kind, pct):
         cv, lbl = self.meter[kind]
         cv.delete("all")
@@ -678,62 +1201,96 @@ class App:
         cv.create_line(x, 0, x, 20, fill="#ffeb3b", width=2)
         lbl.config(text=f"{pct:.0f}%")
 
-    def on_tick(self):
-        self.tick += 1
-        # tecla global liga/desliga
-        vk = FKEYS.get(self.cfg["toggle_key"], 0x77)
-        down = key_down(vk)
-        if down and not self.prev_toggle:
-            self.toggle()
-        self.prev_toggle = down
-
-        if self.tick % 2 == 0:
-            st = self.bot.state
-            self.draw_meter("life", st["life"])
-            self.draw_meter("mana", st["mana"])
-            if not self.bot.armed:
-                text = "Desligado"
-            elif st["warn"]:
-                text = st["warn"]
-            elif st["focused"] and not st["hud_ok"]:
-                text = "HUD oculto (janela aberta) - pausado"
-            elif st["dead"]:
-                text = "Personagem morto - pausado"
-            elif not st["game_found"] and self.cfg["require_focus"]:
-                text = "Ligado - PoE2 não encontrado"
-            elif not st["focused"]:
-                text = "Ligado - aguardando o PoE2 em foco"
-            else:
-                text = "ATIVO - monitorando"
-            self.status.config(text=text)
-            n = self.bot.counts
-            self.counter.config(text=f"Poções usadas: vida {n['life']} | mana {n['mana']}")
-
-            lines = []
-            while not self.bot.logq.empty():
-                lines.append(self.bot.logq.get_nowait())
-            if lines:
+    def drain_log(self):
+        new = []
+        while not self.bot.logq.empty():
+            new.append(self.bot.logq.get_nowait())
+        if not new:
+            return
+        self.log_lines.extend(new)
+        self.last_log = new[-1][10:].strip()
+        if self.logbox is not None:
+            try:
                 self.logbox.config(state="normal")
-                self.logbox.insert("end", "\n".join(lines) + "\n")
+                self.logbox.insert("end", "\n".join(new) + "\n")
                 total = int(self.logbox.index("end-1c").split(".")[0])
                 if total > 300:
                     self.logbox.delete("1.0", f"{total - 300}.0")
                 self.logbox.see("end")
                 self.logbox.config(state="disabled")
+            except tk.TclError:
+                self.logbox = None
 
-        if self.bot.cfg_changed:
-            self.bot.cfg_changed = False
-            self.dirty = True
-        if self.tick % 20 == 0 and self.dirty:
-            save_cfg(self.cfg)
-            self.dirty = False
-        self.root.after(50, self.on_tick)
+    def on_tick(self):
+        try:
+            self.tick += 1
+            # tecla global liga/desliga + comandos da bandeja (barato, roda sempre)
+            down = key_down(FKEYS.get(self.cfg["toggle_key"], 0x77))
+            if down and not self.prev_toggle:
+                self.toggle()
+            self.prev_toggle = down
+            while not self.tray_q.empty():
+                cmd = self.tray_q.get_nowait()
+                if cmd == "open":
+                    self.from_tray()
+                elif cmd == "toggle":
+                    self.toggle()
+                elif cmd == "quit":
+                    self.on_close()
+                    return
 
-    def on_close(self):
+            visible = bool(self.root.winfo_viewable())
+            floats_open = any(w.winfo_exists() for w in self.floats.values())
+            overlay_want = bool(self.cfg.get("hud_overlay", True) and self.bot.state["game_found"])
+            period = 3 if visible else (6 if overlay_want else 20)
+            if self.tick % period == 0:
+                self.bot.need_display = visible or floats_open or overlay_want
+                self.bot.idle_ms = self.cfg["idle_poll_ms"] if (visible or floats_open) else max(400, self.cfg["idle_poll_ms"])
+                self.drain_log()
+                if visible:
+                    st = self.bot.state
+                    self.draw_meter("life", st["life"])
+                    self.draw_meter("mana", st["mana"])
+                    self.status.config(text=self.status_info()[0])
+                    n = self.bot.counts
+                    self.counter.config(text=f"Poções usadas: vida {n['life']} | mana {n['mana']}")
+                if overlay_want or self.overlay.shown:
+                    self.overlay.update()
+                else:
+                    self.overlay.hide()
+                while not self.upd_q.empty():
+                    self.handle_update_result(*self.upd_q.get_nowait())
+                if self.bot.cfg_changed:
+                    self.bot.cfg_changed = False
+                    self.dirty = True
+                if self.dirty and self.tick % (period * 10) == 0:
+                    save_cfg(self.cfg)
+                    self.dirty = False
+                if not visible and time.time() - self.last_trim > 180:
+                    trim_memory()
+                    self.last_trim = time.time()
+        except Exception as e:  # nunca deixa o laço da interface morrer
+            try:
+                self.bot.log(f"Erro na interface: {e}")
+            except Exception:
+                pass
+        self.root.after(60, self.on_tick)
+
+    # ---------------------------------------------------------------- encerramento
+    def shutdown(self):
         self.bot.armed = False
         self.bot.stop_ev.set()
         save_cfg(self.cfg)
+        if self.tray is not None:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
+        self.overlay.destroy()
         self.root.destroy()
+
+    def on_close(self):
+        self.shutdown()
 
 
 _MUTEX = None
@@ -759,6 +1316,7 @@ def acquire_single_instance(wait=0.0):
 def main():
     global _MUTEX
     enable_dpi_awareness()
+    setup_winapi()
     _MUTEX = acquire_single_instance(8.0 if os.environ.get("POE2AP_RESTART") else 0.0)
     if _MUTEX is None:
         r = tk.Tk()
