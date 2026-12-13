@@ -1,0 +1,202 @@
+"""
+Launcher do Auto Potion PoE2 (é isto que vira o .exe).
+
+A cada abertura ele:
+  1. garante que existe uma cópia do programa em %APPDATA%\\PoE2AutoPotion\\app (vem embutida no .exe);
+  2. procura uma versão mais nova em "update_source" (link do GitHub raw OU uma pasta do seu PC);
+  3. se achar, valida (compila) e troca, guardando a anterior como .bak;
+  4. roda o programa. Se uma atualização quebrar ao abrir, volta sozinho para a versão anterior.
+
+Configuração/dados ficam em %APPDATA%\\PoE2AutoPotion (config.json, hud_template.npz,
+update_config.json, launcher.log) e NÃO são apagados nas atualizações.
+"""
+import json
+import os
+import re
+import runpy
+import shutil
+import sys
+import time
+import traceback
+import urllib.request
+
+APP_NAME = "PoE2AutoPotion"
+SCRIPT_NAME = "poe2_autopotion_gui.py"
+# Preencha antes de gerar o .exe (ou edite depois em update_config.json):
+#   "https://raw.githubusercontent.com/SEU_USUARIO/SEU_REPO/main/"   ou   "C:\\PoE2AP\\updates"
+DEFAULT_UPDATE_SOURCE = "https://raw.githubusercontent.com/wandersonlt/Autopotion-Poe2/main/"
+
+DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
+APP_DIR = os.path.join(DATA_DIR, "app")
+CACHED = os.path.join(APP_DIR, SCRIPT_NAME)
+BACKUP = CACHED + ".bak"
+LOG = os.path.join(DATA_DIR, "launcher.log")
+UPDATE_CFG = os.path.join(DATA_DIR, "update_config.json")
+
+
+def _force_imports():
+    """Nunca é chamada: serve só para o PyInstaller embutir tudo que o programa usa.
+    Se uma atualização futura precisar de biblioteca nova, é preciso gerar o .exe de novo."""
+    import base64, collections, copy, ctypes, datetime, functools, glob, hashlib, itertools  # noqa
+    import json, logging, math, pathlib, queue, random, re, shutil, ssl, struct, subprocess  # noqa
+    import tempfile, threading, time, traceback, urllib.request, webbrowser, zlib  # noqa
+    import tkinter, tkinter.messagebox, tkinter.ttk  # noqa
+    import mss, mss.tools, numpy  # noqa
+
+
+def log(msg):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n")
+        if os.path.getsize(LOG) > 200_000:  # mantém o log pequeno
+            with open(LOG, "r", encoding="utf-8") as f:
+                tail = f.read()[-50_000:]
+            with open(LOG, "w", encoding="utf-8") as f:
+                f.write(tail)
+    except Exception:
+        pass
+
+
+def read(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except Exception:
+        return None
+
+
+def write_atomic(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def version_of(text):
+    m = re.search(r'^APP_VERSION\s*=\s*"([\d.]+)"', text or "", re.M)
+    return tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
+
+
+def load_update_cfg():
+    cfg = {"update_source": DEFAULT_UPDATE_SOURCE, "auto_update": True, "skip_version": ""}
+    raw = read(UPDATE_CFG)
+    if raw:
+        try:
+            cfg.update(json.loads(raw))
+        except Exception:
+            pass
+    else:
+        try:
+            write_atomic(UPDATE_CFG, json.dumps(cfg, indent=2))
+        except Exception:
+            pass
+    return cfg
+
+
+def save_update_cfg(cfg):
+    try:
+        write_atomic(UPDATE_CFG, json.dumps(cfg, indent=2))
+    except Exception:
+        pass
+
+
+def fetch_remote(source):
+    """Baixa o script de um link http(s) ou lê de uma pasta local."""
+    source = source.strip()
+    if source.lower().startswith("http"):
+        url = source.rstrip("/") + "/" + SCRIPT_NAME
+        req = urllib.request.Request(url, headers={"User-Agent": APP_NAME, "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.read().decode("utf-8")
+    return read(os.path.join(source, SCRIPT_NAME))
+
+
+def bundled_path():
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, SCRIPT_NAME)
+
+
+def prepare():
+    """Deixa a melhor versão disponível em CACHED. Retorna a versão baixada agora (ou None)."""
+    os.makedirs(APP_DIR, exist_ok=True)
+    bundled, cached = read(bundled_path()), read(CACHED)
+    if bundled and (not cached or version_of(bundled) > version_of(cached)):
+        if cached:
+            write_atomic(BACKUP, cached)
+        write_atomic(CACHED, bundled)
+        cached = bundled
+        log(f"Versão embutida instalada: {'.'.join(map(str, version_of(bundled)))}")
+
+    cfg = load_update_cfg()
+    src = (cfg.get("update_source") or "").strip()
+    if not (src and cfg.get("auto_update", True)):
+        return None
+    try:
+        remote = fetch_remote(src)
+        if not remote:
+            return None
+        rv = version_of(remote)
+        if rv <= version_of(cached) or ".".join(map(str, rv)) == cfg.get("skip_version"):
+            return None
+        compile(remote, SCRIPT_NAME, "exec")  # valida a sintaxe antes de trocar
+        if cached:
+            write_atomic(BACKUP, cached)
+        write_atomic(CACHED, remote)
+        log(f"Atualizado para {'.'.join(map(str, rv))}")
+        return ".".join(map(str, rv))
+    except Exception as e:
+        log(f"Falha ao checar atualização (segue com a versão atual): {e}")
+        return None
+
+
+def show_error(text):
+    try:
+        import tkinter
+        from tkinter import messagebox
+        r = tkinter.Tk()
+        r.withdraw()
+        messagebox.showerror("Auto Potion PoE2", text)
+    except Exception:
+        pass
+
+
+def run_app(updated_to):
+    os.environ["POE2AP_DATA"] = DATA_DIR
+    try:
+        runpy.run_path(CACHED, run_name="__main__")
+        return
+    except SystemExit:
+        return
+    except BaseException:
+        err = traceback.format_exc()
+        log("Erro ao abrir:\n" + err)
+    # a atualização recém-baixada quebrou? volta para a anterior e não tenta essa versão de novo
+    if updated_to and os.path.exists(BACKUP):
+        cfg = load_update_cfg()
+        cfg["skip_version"] = updated_to
+        save_update_cfg(cfg)
+        shutil.copyfile(BACKUP, CACHED)
+        log(f"Voltei para a versão anterior (a {updated_to} deu erro).")
+        try:
+            runpy.run_path(CACHED, run_name="__main__")
+            return
+        except SystemExit:
+            return
+        except BaseException:
+            log("Erro também na versão anterior:\n" + traceback.format_exc())
+    show_error(f"O programa não conseguiu abrir.\nVeja o log em:\n{LOG}")
+
+
+def main():
+    updated = None
+    try:
+        updated = prepare()
+    except Exception:
+        log("Erro no prepare:\n" + traceback.format_exc())
+    run_app(updated)
+
+
+if __name__ == "__main__":
+    main()
