@@ -7,8 +7,8 @@ A cada abertura ele:
   3. se achar, PERGUNTA se você quer atualizar; se sim, valida (compila) e troca, guardando a anterior como .bak;
   4. roda o programa. Se uma atualização quebrar ao abrir, volta sozinho para a versão anterior.
 
-Configuração/dados ficam em %APPDATA%\\PoE2AutoPotion (config.json, hud_template.npz,
-update_config.json, launcher.log) e NÃO são apagados nas atualizações.
+A pasta do programa (PoE2AutoPotion) é criada AO LADO DO .exe: app\\ (script), config\\, calibracao\\,
+logs\\, backups\\, update_config.json. Nada disso é apagado nas atualizações.
 """
 import json
 import os
@@ -20,18 +20,37 @@ import time
 import traceback
 import urllib.request
 
-LAUNCHER_API = 2  # sobe quando uma versão do script exigir um .exe novo (biblioteca nova)
+LAUNCHER_API = 3  # sobe quando uma versão do script exigir um .exe novo (biblioteca nova)
 APP_NAME = "PoE2AutoPotion"
 SCRIPT_NAME = "poe2_autopotion_gui.py"
 # Preencha antes de gerar o .exe (ou edite depois em update_config.json):
 #   "https://raw.githubusercontent.com/SEU_USUARIO/SEU_REPO/main/"   ou   "C:\\PoE2AP\\updates"
 DEFAULT_UPDATE_SOURCE = "https://raw.githubusercontent.com/wandersonlt/Autopotion-Poe2/main/"
 
-DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
+LEGACY_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
+
+
+def pick_data_dir():
+    """Pasta do programa: criada AO LADO DO .exe (cai para %APPDATA% se a pasta do .exe não for gravável)."""
+    if getattr(sys, "frozen", False):
+        cand = os.path.join(os.path.dirname(os.path.abspath(sys.executable)), APP_NAME)
+        try:
+            os.makedirs(cand, exist_ok=True)
+            t = os.path.join(cand, ".w")
+            with open(t, "w"):
+                pass
+            os.remove(t)
+            return cand
+        except OSError:
+            pass
+    return LEGACY_DIR
+
+
+DATA_DIR = pick_data_dir()
 APP_DIR = os.path.join(DATA_DIR, "app")
 CACHED = os.path.join(APP_DIR, SCRIPT_NAME)
 BACKUP = CACHED + ".bak"
-LOG = os.path.join(DATA_DIR, "launcher.log")
+LOG = os.path.join(DATA_DIR, "logs", "launcher.log")
 UPDATE_CFG = os.path.join(DATA_DIR, "update_config.json")
 
 
@@ -43,12 +62,11 @@ def _force_imports():
     import tempfile, threading, time, traceback, urllib.request, webbrowser, zlib  # noqa
     import tkinter, tkinter.font, tkinter.messagebox, tkinter.ttk  # noqa
     import mss, mss.tools, numpy  # noqa
-    import pystray, PIL.Image, PIL.ImageDraw  # noqa
 
 
 def log(msg):
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
         with open(LOG, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n")
         if os.path.getsize(LOG) > 200_000:  # mantém o log pequeno
@@ -156,9 +174,26 @@ def bundled_path():
     return os.path.join(base, SCRIPT_NAME)
 
 
+def migrate_legacy():
+    """Primeira vez com a pasta ao lado do .exe: traz a fonte de atualização e o programa da pasta antiga."""
+    if DATA_DIR == LEGACY_DIR or not os.path.isdir(LEGACY_DIR):
+        return
+    try:
+        src_cfg = os.path.join(LEGACY_DIR, "update_config.json")
+        if os.path.isfile(src_cfg) and not os.path.exists(UPDATE_CFG):
+            shutil.copyfile(src_cfg, UPDATE_CFG)
+        src_app = os.path.join(LEGACY_DIR, "app")
+        if os.path.isdir(src_app) and not os.path.exists(APP_DIR):
+            shutil.copytree(src_app, APP_DIR)
+        log(f"Dados migrados de {LEGACY_DIR} para {DATA_DIR}")
+    except Exception as e:
+        log(f"Falha ao migrar dados antigos: {e}")
+
+
 def prepare():
     """Deixa a melhor versão disponível em CACHED. Retorna a versão baixada agora (ou None)."""
     os.makedirs(APP_DIR, exist_ok=True)
+    migrate_legacy()
     bundled, cached = read(bundled_path()), read(CACHED)
     if bundled and (not cached or version_of(bundled) > version_of(cached)):
         if cached:
@@ -213,6 +248,7 @@ def show_error(text):
 
 def run_app(updated_to):
     os.environ["POE2AP_DATA"] = DATA_DIR
+    os.environ["POE2AP_LAUNCHER_API"] = str(LAUNCHER_API)
     try:
         runpy.run_path(CACHED, run_name="__main__")
         return

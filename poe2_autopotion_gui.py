@@ -1,11 +1,12 @@
 """
 Auto Potion PoE2 - interface gráfica (leitura de tela, nada é injetado no jogo).
 
-Novidades da v1.2:
-  * HUD sobre a barra de título do jogo (modo janela): status, vida/mana e o último evento do log.
-  * Menus flutuantes (uma caixa separada para cada grupo de ajustes).
-  * Minimizar -> bandeja do sistema, com consumo mínimo de CPU/memória.
-  * Atualização com confirmação (também pelo menu Sistema).
+v1.4: pasta do programa ao lado do .exe (config, calibração por resolução com imagens, logs, backups).
+v1.3:
+  * Funciona em qualquer resolução/proporção, em janela, borderless ou tela cheia: os recortes são
+    relativos à área do jogo (cantos + escala pela altura), não a pixels fixos do monitor.
+  * Se não reconhecer os orbes/HUD, o programa AVISA na tela ("ajustando, aguarde") e faz o ajuste sozinho.
+  * Bandeja do sistema feita só com ctypes (não exige bibliotecas novas no .exe).
 """
 import base64
 import copy
@@ -15,12 +16,12 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
-import tkinter.font as tkfont
 import urllib.request
 from collections import deque
 from ctypes import wintypes
@@ -30,17 +31,139 @@ import mss
 import mss.tools
 import numpy as np
 
-APP_VERSION = "1.2.0"
-LAUNCHER_API = 2  # versão mínima do .exe/launcher necessária para esta versão do script
-# Com o executável, o launcher define POE2AP_DATA (config e modelo do HUD sobrevivem às atualizações)
-DATA_DIR = os.environ.get("POE2AP_DATA") or os.path.dirname(os.path.abspath(__file__))
-os.makedirs(DATA_DIR, exist_ok=True)
-CFG_PATH = os.path.join(DATA_DIR, "config.json")
-TEMPLATE_PATH = os.path.join(DATA_DIR, "hud_template.npz")
-UPDATE_CFG_PATH = os.path.join(DATA_DIR, "update_config.json")
+try:  # opcional: o .exe antigo pode não trazer este módulo
+    import tkinter.font as tkfont
+except Exception:
+    tkfont = None
+
+APP_VERSION = "1.4.0"
+LAUNCHER_API = 1  # versão mínima do .exe/launcher que esta versão exige (1 = qualquer .exe já gerado)
+RUNNING_API = int(os.environ.get("POE2AP_LAUNCHER_API", "1"))  # versão do launcher que está rodando
+APP_NAME = "PoE2AutoPotion"
+# O launcher (se houver) guarda update_config.json em POE2AP_DATA; é lá que ele lê a fonte das atualizações.
+LAUNCHER_DIR = os.environ.get("POE2AP_DATA") or ""
+
+
+def _writable(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+        t = os.path.join(path, ".w")
+        with open(t, "w"):
+            pass
+        os.remove(t)
+        return True
+    except OSError:
+        return False
+
+
+def resolve_home():
+    """Pasta do programa: criada AO LADO DO .exe na primeira execução (ou ao lado do script)."""
+    if getattr(sys, "frozen", False):
+        cand = os.path.join(os.path.dirname(os.path.abspath(sys.executable)), APP_NAME)
+        if _writable(cand):
+            return cand
+    if LAUNCHER_DIR and _writable(LAUNCHER_DIR):
+        return LAUNCHER_DIR
+    here = os.path.dirname(os.path.abspath(__file__))
+    cand = os.path.join(here, APP_NAME)
+    return cand if _writable(cand) else here
+
+
+HOME = resolve_home()
+LAUNCHER_DIR = LAUNCHER_DIR or HOME
+CONFIG_DIR = os.path.join(HOME, "config")
+CAL_DIR = os.path.join(HOME, "calibracao")
+LOG_DIR = os.path.join(HOME, "logs")
+BACKUP_DIR = os.path.join(HOME, "backups")
+for _d in (CONFIG_DIR, CAL_DIR, LOG_DIR, BACKUP_DIR):
+    os.makedirs(_d, exist_ok=True)
+DATA_DIR = HOME
+CFG_PATH = os.path.join(CONFIG_DIR, "config.json")
+UPDATE_CFG_PATH = os.path.join(LAUNCHER_DIR, "update_config.json")
+LOG_PATH = os.path.join(LOG_DIR, "app.log")
 SELF_PATH = os.path.abspath(__file__)
 
-# ROIs = [x1, y1, x2, y2] relativos ao canto do monitor, na resolução calib_res
+README = """PoE2 Auto Potion - pasta do programa
+====================================
+Esta pasta foi criada automaticamente na primeira execução, ao lado do .exe.
+
+config\\config.json     suas configurações (poções, teclas, HUD...)
+calibracao\\<LxA>\\     uma pasta por resolução da área do jogo (ex.: 1920x1017), gerada NESTE computador:
+    perfil.json          geometria reconhecida nessa resolução
+    previa.png           prévia com os recortes desenhados
+    vida_orbe.png / mana_orbe.png   imagens dos orbes usadas na calibração
+    hud_vida.png / hud_mana.png     trechos fixos do HUD (detectam janelas abertas por cima)
+    hud_template.npz     modelo gerado a partir das imagens acima
+logs\\app.log           registro de eventos
+backups\\               cópias de segurança (configuração e versões anteriores do programa)
+update_config.json      fonte das atualizações
+
+As atualizações trocam apenas o programa: esta pasta e tudo dentro dela é preservado.
+Para refazer a calibração de uma resolução, apague a pasta dela ou use Calibração > Ajustar.
+"""
+
+
+def ensure_readme():
+    p = os.path.join(HOME, "LEIA-ME.txt")
+    if not os.path.exists(p):
+        try:
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(README)
+        except OSError:
+            pass
+
+
+def migrate_legacy():
+    """Traz a configuração de versões anteriores (pasta antiga em %APPDATA% ou ao lado do script)."""
+    if os.path.exists(CFG_PATH):
+        return
+    cands = [os.path.join(LAUNCHER_DIR, "config.json"),
+             os.path.join(os.environ.get("APPDATA", ""), APP_NAME, "config.json"),
+             os.path.join(os.path.dirname(SELF_PATH), "config.json")]
+    for c in cands:
+        if c and os.path.isfile(c):
+            try:
+                shutil.copyfile(c, CFG_PATH)
+            except OSError:
+                pass
+            break
+
+
+def _prune(folder, prefix, keep):
+    try:
+        files = sorted((os.path.join(folder, f) for f in os.listdir(folder) if f.startswith(prefix)),
+                       key=os.path.getmtime, reverse=True)
+        for old in files[keep:]:
+            os.remove(old)
+    except OSError:
+        pass
+
+
+def backup_config():
+    """Uma cópia por dia da configuração (guarda as 5 mais recentes)."""
+    if not os.path.exists(CFG_PATH):
+        return
+    dst = os.path.join(BACKUP_DIR, f"config_{time.strftime('%Y%m%d')}.json")
+    if not os.path.exists(dst):
+        try:
+            shutil.copyfile(CFG_PATH, dst)
+        except OSError:
+            return
+        _prune(BACKUP_DIR, "config_", 5)
+
+
+def append_log(lines):
+    try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 300_000:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+# Geometria "relativa à área do jogo": x medido a partir da borda esquerda (vida) ou direita (mana),
+# y medido a partir da borda de baixo; tudo na escala de ref_h (altura da área do jogo na calibração).
 DEFAULT = {
     "monitor": "auto",              # "auto" (monitor onde o jogo está) ou índice do mss (1, 2, ...)
     "fallback_monitor": 2,
@@ -60,23 +183,31 @@ DEFAULT = {
     "float_topmost": True,          # menus flutuantes sempre no topo
     "min_to_tray": True,            # minimizar vai para a bandeja
     "win_pos": {},                  # posição lembrada de cada menu flutuante
-    "calib_res": [1920, 1080],
-    "life": {"roi": [118, 865, 132, 1010], "full_rows": 132, "threshold": 85, "key": "1", "cooldown": 0.6},
-    "mana": {"roi": [1795, 865, 1809, 1000], "full_rows": 124, "threshold": 50, "key": "2", "cooldown": 0.6},
+    "roi_mode": "client",
+    "ref_h": 1017,
+    "life": {"roi": [118, -175, 132, -30], "patch": [14, -155, 54, -40], "full_rows": 132,
+             "threshold": 85, "key": "1", "cooldown": 0.6},
+    "mana": {"roi": [-125, -175, -111, -40], "patch": [-57, -90, -22, -40], "full_rows": 124,
+             "threshold": 50, "key": "2", "cooldown": 0.6},
 }
 
-EXP_ROWS = {"life": 133, "mana": 124}   # altura típica do líquido cheio em 1080p
+EXP_FRAC = {"life": 0.1308, "mana": 0.1219}  # altura do líquido cheio / altura da área do jogo
+# trecho fixo do HUD (estátua ao lado do orbe) em múltiplos do raio: (x1, x2, y1, y2) a partir do centro
+PATCH_K = {"life": (-1.68, -1.07, -0.83, 0.90), "mana": (1.02, 1.58, 0.30, 1.12)}
 SCANCODES = {"1": 0x02, "2": 0x03, "3": 0x04, "4": 0x05, "5": 0x06}
 FKEYS = {f"F{i}": 0x6F + i for i in range(5, 13)}
 
 
 # ====================================================================== config
 def load_cfg():
+    """Retorna (config, precisa_ajustar). Configs antigas (pixels fixos) são migradas e pedem ajuste."""
     cfg = copy.deepcopy(DEFAULT)
+    legacy = False  # arquivo existente de versão antiga (recortes em pixels fixos)?
     if os.path.exists(CFG_PATH):
         try:
             with open(CFG_PATH, "r", encoding="utf-8") as f:
                 user = json.load(f)
+            legacy = user.get("roi_mode") != "client"
             for k, v in user.items():
                 if isinstance(v, dict) and isinstance(cfg.get(k), dict):
                     cfg[k].update(v)
@@ -84,7 +215,15 @@ def load_cfg():
                     cfg[k] = v
         except Exception:
             pass
-    return cfg
+    needs = False
+    if legacy:
+        for k in ("life", "mana"):
+            for key in ("roi", "patch", "full_rows"):
+                cfg[k][key] = copy.deepcopy(DEFAULT[k][key])
+        cfg["ref_h"], cfg["roi_mode"] = DEFAULT["ref_h"], "client"
+        cfg.pop("calib_res", None)
+        needs = True
+    return cfg, needs
 
 
 def save_cfg(cfg):
@@ -174,59 +313,86 @@ def longest_run(idx):
     return best
 
 
-def detect_orb(frame, kind):
-    """Acha o orbe no quadro inteiro do monitor. Retorna ROI, full_rows e se estava cheio."""
+# ---------------------------------------------------------------------- geometria (qualquer resolução)
+def box_in_frame(rel, kind, W, H, ref_h):
+    """Caixa relativa (cantos + escala pela altura) -> pixels dentro da área do jogo (W x H)."""
+    s = H / float(ref_h)
+    bx = 0 if kind == "life" else W
+    x1, y1, x2, y2 = rel
+    X1, X2 = int(bx + x1 * s), int(bx + x2 * s)
+    Y1, Y2 = int(H + y1 * s), int(H + y2 * s)
+    X1, Y1 = max(0, min(X1, W - 3)), max(0, min(Y1, H - 3))
+    X2, Y2 = min(W, max(X2, X1 + 2)), min(H, max(Y2, Y1 + 2))
+    return [X1, Y1, X2, Y2]
+
+
+def grab_rect(sct, rect):
+    left, top, w, h = rect
+    return np.array(sct.grab({"left": int(left), "top": int(top), "width": int(w), "height": int(h)}))
+
+
+def client_rect(hwnd, mon):
+    """Área do jogo na tela (sem barra de título/bordas). Sem janela: o monitor inteiro."""
+    g = game_geometry(hwnd) if hwnd else None
+    if g and g["cw"] > 300 and g["ch"] > 200:
+        return (g["cx"], g["cy"], g["cw"], g["ch"])
+    return (mon["left"], mon["top"], mon["width"], mon["height"])
+
+
+SCALES = (1.0, 0.9, 1.1, 0.8, 1.25, 0.7, 1.5)  # escalas de interface testadas (1.0 = padrão do jogo)
+
+
+def detect_orb(frame, kind, s=1.0):
+    """Acha o orbe na área do jogo para a escala de interface s. Retorna ROI/trecho do HUD em pixels."""
     H, W = frame.shape[:2]
-    exp = EXP_ROWS[kind] * H / 1080.0
-    y0 = int(H * 0.79)  # abaixo do chão/efeitos; o topo do orbe fica em ~80% da altura
-    # faixa estreita em volta do orbe (evita o frasco ao lado e efeitos vermelhos da tela)
-    x0, x1 = (int(W * 0.03), int(W * 0.10)) if kind == "life" else (int(W * 0.90), int(W * 0.97))
+    exp = EXP_FRAC[kind] * H * s
+    y0 = max(0, int(H - 0.20 * H * s))
+    if kind == "life":
+        x0, x1 = int(0.03 * H * s), int(0.20 * H * s)
+    else:
+        x0, x1 = W - int(0.20 * H * s), W - int(0.03 * H * s)
     m = MASKS[kind](frame[y0:H, x0:x1])
     cols = m.sum(axis=0)
-    if cols.max() < exp * 0.25:
+    if cols.size == 0 or cols.max() < exp * 0.12:
         return None
     cx = int(np.convolve(cols, np.ones(9) / 9.0, "same").argmax())
-    hw = max(4, int(7 * W / 1920))
+    hw = max(4, int(0.0065 * H * s))
     band = m[:, max(0, cx - hw):cx + hw + 1]
     idx = np.where(band.mean(axis=1) >= 0.5)[0]
     if len(idx) == 0:
         return None
     n, start, end = longest_run(idx)
-    full = n >= 0.92 * exp
     bottom = y0 + end
+    if bottom < H - 0.10 * H * s or n < 6:
+        return None
+    full = n >= 0.85 * exp and start > 0  # start > 0: não foi cortado pelo topo da região de busca
     top = y0 + start if full else bottom - int(exp)
-    pad_t, pad_b = int(8 * H / 1080), int(4 * H / 1080)
-    roi = [x0 + cx - hw, top - pad_t, x0 + cx + hw + 1, bottom + pad_b]
-    return {"roi": roi, "full_rows": int(n if full else exp), "exact": bool(full)}
+    pad_t, pad_b = int(0.12 * exp), int(0.03 * exp) + 2
+    r = exp / 2.0
+    ccx, ccy = x0 + cx, bottom - r
+    k = PATCH_K[kind]
+    return {"roi": [x0 + cx - hw, top - pad_t, x0 + cx + hw + 1, bottom + pad_b],
+            "full_rows": int(n if full else exp), "exact": bool(full), "cx": ccx, "bottom": bottom,
+            "r": r, "scale": s, "q": abs(n / exp - 1.0) if full else 9.0,
+            "patch": [int(ccx + k[0] * r), int(ccy + k[2] * r), int(ccx + k[1] * r), int(ccy + k[3] * r)]}
 
 
-def scaled_roi(cfg, kind, mon):
-    cw, ch = cfg["calib_res"]
-    sx, sy = mon["width"] / cw, mon["height"] / ch
-    x1, y1, x2, y2 = cfg[kind]["roi"]
-    X1, Y1, X2, Y2 = int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy)
-    X1, Y1 = max(0, X1), max(0, Y1)
-    X2, Y2 = min(mon["width"], max(X2, X1 + 2)), min(mon["height"], max(Y2, Y1 + 2))
-    return [X1, Y1, X2, Y2], max(1, int(cfg[kind]["full_rows"] * sy))
-
-
-def grab_roi(sct, mon, roi):
-    x1, y1, x2, y2 = roi
-    return np.array(sct.grab({"left": mon["left"] + x1, "top": mon["top"] + y1,
-                              "width": x2 - x1, "height": y2 - y1}))
+def detect_both(frame):
+    """Procura os dois orbes testando várias escalas de interface; escolhe a que melhor se encaixa."""
+    H = frame.shape[0]
+    best = None
+    for s in SCALES:
+        life, mana = detect_orb(frame, "life", s), detect_orb(frame, "mana", s)
+        if life is None or mana is None or abs(life["bottom"] - mana["bottom"]) > 0.04 * H * max(s, 1.0):
+            continue
+        exact = life["exact"] and mana["exact"] and life["q"] < 0.15 and mana["q"] < 0.15
+        cand = (0 if exact else 1, (life["q"] + mana["q"]) if exact else abs(s - 1.0), {"life": life, "mana": mana})
+        if best is None or cand[:2] < best[:2]:
+            best = cand
+    return best[2] if best else None
 
 
 # ====================================================================== visibilidade do HUD do jogo
-# Trechos fixos do HUD (estátuas ao lado dos orbes), em coordenadas de 1920x1080.
-HUD_PATCH = {"life": [14, 885, 54, 1000], "mana": [1852, 900, 1892, 1000]}
-
-
-def hud_box(kind, W, H):
-    x1, y1, x2, y2 = HUD_PATCH[kind]
-    sx, sy = W / 1920.0, H / 1080.0
-    return [int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy)]
-
-
 def thumb(gray, h=24, w=12):
     ri = np.linspace(0, gray.shape[0], h + 1).astype(int)
     ci = np.linspace(0, gray.shape[1], w + 1).astype(int)
@@ -248,30 +414,97 @@ def corr(a, b):
     return float((a * b).sum() / d) if d > 1e-6 else 0.0
 
 
-def load_templates():
+def profile_dir(key):
+    return os.path.join(CAL_DIR, key)
+
+
+def save_png(bgra, path):
     try:
-        z = np.load(TEMPLATE_PATH)
+        rgb = np.ascontiguousarray(bgra[..., [2, 1, 0]])
+        mss.tools.to_png(rgb.tobytes(), (rgb.shape[1], rgb.shape[0]), output=path)
+    except Exception:
+        pass
+
+
+def draw_box(arr, box, color, th=2):
+    x1, y1, x2, y2 = box
+    h, w = arr.shape[:2]
+    x1, x2, y1, y2 = max(0, x1), min(w, x2), max(0, y1), min(h, y2)
+    arr[y1:min(h, y1 + th), x1:x2] = color
+    arr[max(0, y2 - th):y2, x1:x2] = color
+    arr[y1:y2, x1:min(w, x1 + th)] = color
+    arr[y1:y2, max(0, x2 - th):x2] = color
+
+
+def load_templates(key):
+    try:
+        z = np.load(os.path.join(profile_dir(key), "hud_template.npz"))
         return {"life": z["life"], "mana": z["mana"]}
     except Exception:
         return {}
 
 
-def capture_templates(frame):
-    """Grava o modelo do HUD a partir de um quadro inteiro do monitor (HUD visível)."""
+def capture_templates(frame, cfg, key):
+    """Grava o modelo do HUD (e as imagens dos trechos) no perfil desta resolução."""
     H, W = frame.shape[:2]
+    d = profile_dir(key)
+    os.makedirs(d, exist_ok=True)
     tpl = {}
-    for kind in ("life", "mana"):
-        x1, y1, x2, y2 = hud_box(kind, W, H)
-        v = patch_vec(frame[y1:y2, x1:x2])
+    for kind, name in (("life", "vida"), ("mana", "mana")):
+        x1, y1, x2, y2 = box_in_frame(cfg[kind]["patch"], kind, W, H, cfg["ref_h"])
+        crop = frame[y1:y2, x1:x2]
+        v = patch_vec(crop)
         if v is not None and float(v.std()) > 4:
             tpl[kind] = v
+            save_png(crop, os.path.join(d, f"hud_{name}.png"))
     if len(tpl) == 2:
         try:
-            np.savez(TEMPLATE_PATH, life=tpl["life"], mana=tpl["mana"])
+            np.savez(os.path.join(d, "hud_template.npz"), life=tpl["life"], mana=tpl["mana"])
         except Exception:
             pass
         return tpl
     return {}
+
+
+def save_profile(cfg, key, frame=None, found=None):
+    """perfil.json (geometria) + imagens da calibração desta resolução, geradas neste computador."""
+    d = profile_dir(key)
+    os.makedirs(d, exist_ok=True)
+    data = {"criado_em": time.strftime("%Y-%m-%d %H:%M:%S"), "area_do_jogo": key, "ref_h": cfg["ref_h"]}
+    for kind in ("life", "mana"):
+        data[kind] = {k: cfg[kind][k] for k in ("roi", "patch", "full_rows")}
+    try:
+        with open(os.path.join(d, "perfil.json"), "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except OSError:
+        return
+    if frame is None or found is None:
+        return
+    H, W = frame.shape[:2]
+    for kind, name in (("life", "vida"), ("mana", "mana")):
+        r = found[kind]
+        rad = r["r"]
+        x1, x2 = int(max(0, r["cx"] - 1.3 * rad)), int(min(W, r["cx"] + 1.3 * rad))
+        y1, y2 = int(max(0, r["bottom"] - 2.3 * rad)), int(min(H, r["bottom"] + 0.3 * rad))
+        save_png(frame[y1:y2, x1:x2], os.path.join(d, f"{name}_orbe.png"))
+    y0 = int(H * 0.65)
+    prev = frame[y0:].copy()
+    for kind, col in (("life", (255, 255, 0, 255)), ("mana", (0, 255, 0, 255))):
+        for k2, c2 in (("roi", col), ("patch", (0, 235, 255, 255))):
+            x1, y1, x2, y2 = box_in_frame(cfg[kind][k2], kind, W, H, cfg["ref_h"])
+            draw_box(prev, [x1, y1 - y0, x2, y2 - y0], c2)
+    save_png(prev, os.path.join(d, "previa.png"))
+
+
+def load_profile(key):
+    try:
+        with open(os.path.join(profile_dir(key), "perfil.json"), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if d["ref_h"] and all(k in d[kind] for kind in ("life", "mana") for k in ("roi", "patch", "full_rows")):
+            return d
+    except Exception:
+        pass
+    return None
 
 
 # ====================================================================== Windows (teclado / janelas)
@@ -389,6 +622,225 @@ def trim_memory():
         pass
 
 
+def make_click_through(win):
+    """Janela que não rouba clique nem foco (HUD e avisos sobre o jogo)."""
+    try:
+        u = ctypes.windll.user32
+        wid = win.winfo_id()
+        h = u.GetParent(wid) or wid
+        ex = u.GetWindowLongW(h, -20)
+        u.SetWindowLongW(h, -20, ex | 0x80000 | 0x20 | 0x80 | 0x08000000)
+    except Exception:
+        pass
+
+
+# ====================================================================== bandeja do sistema (só ctypes)
+class WinTray:
+    """Ícone na bandeja sem bibliotecas externas (Shell_NotifyIconW + janela oculta numa thread)."""
+    WM_CB = 0x0401
+
+    def __init__(self, on_cmd, is_armed):
+        self.on_cmd, self.is_armed = on_cmd, is_armed
+        self.hwnd = None
+        self.hicon = None
+        self.ready = threading.Event()
+        self.ok = False
+        self.thread = None
+        self.tip = "Auto Potion PoE2"
+        self.taskbar_msg = 0
+
+    # --- estruturas / API (criadas sob demanda: só existem no Windows)
+    def _api(self):
+        u, sh, gd, k = ctypes.windll.user32, ctypes.windll.shell32, ctypes.windll.gdi32, ctypes.windll.kernel32
+        LRESULT = ctypes.c_ssize_t
+        self.WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", self.WNDPROC), ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HICON),
+                        ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HBRUSH),
+                        ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR)]
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16), ("d", ctypes.c_ubyte * 8)]
+
+        class NID(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint32), ("hWnd", wintypes.HWND), ("uID", ctypes.c_uint32),
+                        ("uFlags", ctypes.c_uint32), ("uCallbackMessage", ctypes.c_uint32), ("hIcon", wintypes.HICON),
+                        ("szTip", ctypes.c_wchar * 128), ("dwState", ctypes.c_uint32), ("dwStateMask", ctypes.c_uint32),
+                        ("szInfo", ctypes.c_wchar * 256), ("uTimeout", ctypes.c_uint32),
+                        ("szInfoTitle", ctypes.c_wchar * 64), ("dwInfoFlags", ctypes.c_uint32), ("guidItem", GUID),
+                        ("hBalloonIcon", wintypes.HICON)]
+
+        class ICONINFO(ctypes.Structure):
+            _fields_ = [("fIcon", wintypes.BOOL), ("xHotspot", wintypes.DWORD), ("yHotspot", wintypes.DWORD),
+                        ("hbmMask", wintypes.HBITMAP), ("hbmColor", wintypes.HBITMAP)]
+
+        self.WNDCLASSW, self.NID, self.ICONINFO = WNDCLASSW, NID, ICONINFO
+        W = wintypes
+        u.DefWindowProcW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+        u.DefWindowProcW.restype = LRESULT
+        u.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        u.RegisterClassW.restype = W.ATOM
+        u.CreateWindowExW.argtypes = [W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_int, W.HWND, W.HMENU, W.HINSTANCE, W.LPVOID]
+        u.CreateWindowExW.restype = W.HWND
+        u.GetMessageW.argtypes = [ctypes.POINTER(W.MSG), W.HWND, W.UINT, W.UINT]
+        u.GetMessageW.restype = ctypes.c_int
+        u.TranslateMessage.argtypes = [ctypes.POINTER(W.MSG)]
+        u.DispatchMessageW.argtypes = [ctypes.POINTER(W.MSG)]
+        u.DispatchMessageW.restype = LRESULT
+        u.DestroyWindow.argtypes = [W.HWND]
+        u.PostQuitMessage.argtypes = [ctypes.c_int]
+        u.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+        u.CreatePopupMenu.restype = W.HMENU
+        u.AppendMenuW.argtypes = [W.HMENU, W.UINT, ctypes.c_size_t, W.LPCWSTR]
+        u.TrackPopupMenu.argtypes = [W.HMENU, W.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, W.HWND, ctypes.c_void_p]
+        u.TrackPopupMenu.restype = ctypes.c_int
+        u.DestroyMenu.argtypes = [W.HMENU]
+        u.GetCursorPos.argtypes = [ctypes.POINTER(W.POINT)]
+        u.SetForegroundWindow.argtypes = [W.HWND]
+        u.CreateIconIndirect.argtypes = [ctypes.POINTER(ICONINFO)]
+        u.CreateIconIndirect.restype = W.HICON
+        u.DestroyIcon.argtypes = [W.HICON]
+        sh.Shell_NotifyIconW.argtypes = [W.DWORD, ctypes.POINTER(NID)]
+        sh.Shell_NotifyIconW.restype = W.BOOL
+        gd.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, W.UINT, W.UINT, ctypes.c_void_p]
+        gd.CreateBitmap.restype = W.HBITMAP
+        gd.DeleteObject.argtypes = [W.HGDIOBJ]
+        k.GetModuleHandleW.argtypes = [W.LPCWSTR]
+        k.GetModuleHandleW.restype = W.HINSTANCE
+        return u, sh, gd, k
+
+    def _icon(self, armed):
+        """Bolinha verde (ligado) ou cinza (desligado) 32x32 com borda branca."""
+        u, sh, gd, k = self.api
+        size, c, R = 32, 15.5, 14.0
+        col = (67, 160, 71) if armed else (158, 158, 158)
+        pix = bytearray(size * size * 4)
+        for y in range(size):
+            for x in range(size):
+                d = ((x - c) ** 2 + (y - c) ** 2) ** 0.5
+                i = (y * size + x) * 4
+                if d <= R - 2.5:
+                    pix[i:i + 4] = bytes((col[2], col[1], col[0], 255))
+                elif d <= R:
+                    pix[i:i + 4] = b"\xff\xff\xff\xff"
+        buf = (ctypes.c_ubyte * len(pix)).from_buffer(pix)
+        color = gd.CreateBitmap(size, size, 1, 32, buf)
+        mask = gd.CreateBitmap(size, size, 1, 1, None)
+        info = self.ICONINFO(True, 0, 0, mask, color)
+        h = u.CreateIconIndirect(ctypes.byref(info))
+        gd.DeleteObject(color)
+        gd.DeleteObject(mask)
+        return h
+
+    def _nid(self):
+        nid = self.NID()
+        nid.cbSize = ctypes.sizeof(self.NID)
+        nid.hWnd, nid.uID, nid.uFlags = self.hwnd, 1, 0x7  # MESSAGE | ICON | TIP
+        nid.uCallbackMessage, nid.hIcon, nid.szTip = self.WM_CB, self.hicon, self.tip[:127]
+        return nid
+
+    def _notify(self, op):
+        return self.api[1].Shell_NotifyIconW(op, ctypes.byref(self._nid()))
+
+    def _menu(self, hwnd):
+        u = self.api[0]
+        m = u.CreatePopupMenu()
+        u.AppendMenuW(m, 0, 1, "Abrir")
+        u.AppendMenuW(m, 0, 2, "Desligar bot" if self.is_armed() else "Ligar bot")
+        u.AppendMenuW(m, 0x800, 0, None)  # separador
+        u.AppendMenuW(m, 0, 3, "Sair")
+        pt = wintypes.POINT()
+        u.GetCursorPos(ctypes.byref(pt))
+        u.SetForegroundWindow(hwnd)
+        cmd = u.TrackPopupMenu(m, 0x0100 | 0x0002 | 0x0020, pt.x, pt.y, 0, hwnd, None)  # RETURNCMD|RIGHTBUTTON|BOTTOMALIGN
+        u.PostMessageW(hwnd, 0, 0, 0)
+        u.DestroyMenu(m)
+        if cmd in (1, 2, 3):
+            self.on_cmd({1: "open", 2: "toggle", 3: "quit"}[cmd])
+
+    def _proc(self, hwnd, msg, wparam, lparam):
+        u = self.api[0]
+        try:
+            if msg == self.WM_CB:
+                ev = lparam & 0xFFFF
+                if ev in (0x0202, 0x0203):      # clique / duplo clique esquerdo
+                    self.on_cmd("open")
+                elif ev in (0x0205, 0x007B):    # botão direito / menu de contexto
+                    self._menu(hwnd)
+                return 0
+            if self.taskbar_msg and msg == self.taskbar_msg:  # explorer reiniciou: recoloca o ícone
+                self._notify(0)
+                return 0
+            if msg == 0x0010:                   # WM_CLOSE
+                u.DestroyWindow(hwnd)
+                return 0
+            if msg == 0x0002:                   # WM_DESTROY
+                self._notify(2)
+                u.PostQuitMessage(0)
+                return 0
+        except Exception:
+            pass
+        return u.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _run(self):
+        try:
+            self.api = u, sh, gd, k = self._api()
+            self._wndproc = self.WNDPROC(self._proc)
+            hinst = k.GetModuleHandleW(None)
+            wc = self.WNDCLASSW()
+            wc.lpfnWndProc, wc.hInstance, wc.lpszClassName = self._wndproc, hinst, "PoE2AutoPotionTray"
+            u.RegisterClassW(ctypes.byref(wc))
+            self.hwnd = u.CreateWindowExW(0, "PoE2AutoPotionTray", "PoE2AP", 0, 0, 0, 0, 0, None, None, hinst, None)
+            self.taskbar_msg = u.RegisterWindowMessageW("TaskbarCreated")
+            self.hicon = self._icon(self.is_armed())
+            self.ok = bool(self.hwnd) and bool(self._notify(0))  # NIM_ADD
+            self.ready.set()
+            if not self.ok:
+                return
+            msg = wintypes.MSG()
+            while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                u.TranslateMessage(ctypes.byref(msg))
+                u.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            self.ok = False
+        finally:
+            self.ready.set()
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        self.ready.wait(3)
+        return self.ok
+
+    def set_armed(self, armed):
+        if not self.ok:
+            return
+        try:
+            old = self.hicon
+            self.hicon = self._icon(armed)
+            self.tip = f"Auto Potion PoE2 - {'LIGADO' if armed else 'desligado'}"
+            self._notify(1)  # NIM_MODIFY
+            if old:
+                self.api[0].DestroyIcon(old)
+        except Exception:
+            pass
+
+    def stop(self):
+        try:
+            if self.ok and self.hwnd:
+                self.api[0].PostMessageW(self.hwnd, 0x0010, 0, 0)
+                if self.thread:
+                    self.thread.join(1.0)
+            if self.hicon:
+                self.api[0].DestroyIcon(self.hicon)
+        except Exception:
+            pass
+        self.ok = False
+
+
 # ====================================================================== bot (thread de fundo)
 class Bot(threading.Thread):
     def __init__(self, cfg):
@@ -396,19 +848,32 @@ class Bot(threading.Thread):
         self.cfg = cfg
         self.armed = False
         self.stop_ev = threading.Event()
-        self.req_detect = threading.Event()
+        self.req_adjust = threading.Event()   # ajuste manual (botão)
+        self.force_adjust = False             # primeira execução / config migrada: ajusta sozinho
         self.logq = queue.Queue()
         self.counts = {"life": 0, "mana": 0}
-        self.state = {"life": 0.0, "mana": 0.0, "focused": False, "dead": False,
-                      "warn": "", "monitor": 1, "game_found": False, "hud_ok": True}
+        self.state = {"life": 0.0, "mana": 0.0, "focused": False, "dead": False, "bad_for": 0.0,
+                      "monitor": 1, "game_found": False, "hud_ok": True, "rect": None}
         self.hwnd = 0
         self.cfg_changed = False
-        self.templates = load_templates()
+        self.templates = {}
+        self.profile_key = None    # resolução (LxA) cuja calibração está em uso
+        self.pending_key = None
+        self.pending_since = 0.0
+        self.want_profile = False  # falta gerar as imagens de calibração desta resolução
+        self.profile_dirty = False
+        self.refine = False        # calibrou com orbe não cheio: refina quando os orbes estiverem cheios
         self.need_display = True   # a interface/HUD precisa das leituras mesmo sem o bot agir
         self.idle_ms = 150
+        self.toast = None          # aviso na tela: {"kind": run|done|fail, "text": ..., "until": ts}
+        self.backup = None
+        self.verify_at = 0.0
 
     def log(self, msg):
         self.logq.put(f"{time.strftime('%H:%M:%S')}  {msg}")
+
+    def set_toast(self, kind, text, secs):
+        self.toast = {"kind": kind, "text": text, "until": time.time() + secs}
 
     def pick_monitor(self, sct):
         sel = self.cfg["monitor"]
@@ -426,41 +891,129 @@ class Bot(threading.Thread):
             sel = 1
         return sel if 1 <= sel < len(mons) else 1
 
-    def do_detect(self, sct, mon):
-        frame = np.array(sct.grab(mon))
-        found, notes = {}, []
+    # ------------------------------------------------------------ ajuste automático do reconhecimento
+    def same_geometry(self, found, W, H):
         for kind in ("life", "mana"):
-            r = detect_orb(frame, kind)
-            if r is None:
-                notes.append(f"{kind}: orbe não encontrado")
-                continue
-            found[kind] = r
-            if not r["exact"]:
-                notes.append(f"{kind}: não estava cheio, usei geometria estimada")
-        if found:
-            self.cfg["calib_res"] = [mon["width"], mon["height"]]
-            for kind, r in found.items():
-                self.cfg[kind]["roi"] = [int(v) for v in r["roi"]]
-                self.cfg[kind]["full_rows"] = r["full_rows"]
+            X1, Y1, X2, Y2 = box_in_frame(self.cfg[kind]["roi"], kind, W, H, self.cfg["ref_h"])
+            f = found[kind]["roi"]
+            if abs((X1 + X2) / 2.0 - (f[0] + f[2]) / 2.0) > 0.02 * H or abs(Y2 - f[3]) > 0.02 * H:
+                return False
+        return True
+
+    @staticmethod
+    def stable(samples, H):
+        for kind in ("life", "mana"):
+            cx = [s[0][kind]["cx"] for s in samples]
+            bt = [s[0][kind]["bottom"] for s in samples]
+            if max(cx) - min(cx) > 0.02 * H or max(bt) - min(bt) > 0.02 * H:
+                return False
+        return True
+
+    def switch_profile(self, key):
+        """Resolução (ou tamanho da janela) mudou: carrega a calibração já salva para ela, se existir."""
+        prof = load_profile(key)
+        c = self.cfg
+        if prof:
+            c["ref_h"] = prof["ref_h"]
+            for kind in ("life", "mana"):
+                c[kind].update({k: prof[kind][k] for k in ("roi", "patch", "full_rows")})
+            self.templates = load_templates(key)
             self.cfg_changed = True
-            tpl = capture_templates(frame)
-            if tpl:
-                self.templates = tpl
-                self.log("Modelo do HUD gravado (usado para pausar quando houver janelas por cima).")
-            else:
-                self.log("Aviso: não consegui gravar o modelo do HUD; deixe o HUD visível e detecte de novo.")
-            self.log("Orbes detectados: " + ", ".join(found) + (" | " + "; ".join(notes) if notes else ""))
+            self.force_adjust = False
+            self.want_profile = False
+            self.log(f"Calibração salva para {key} carregada.")
         else:
-            self.log("Não achei os orbes. Deixe o jogo visível, com vida e mana cheias, e tente de novo.")
+            self.want_profile = True
+            if self.profile_key is not None:
+                self.log(f"Resolução nova ({key}): usando a calibração escalada; se não reconhecer, ajusto sozinho.")
+        self.profile_key = key
+
+    def make_profile(self, sct, rect):
+        """Reconhecimento já funciona nesta resolução: gera a pasta de calibração (imagens + perfil)."""
+        self.want_profile = False
+        left, top, W, H = rect
+        key = f"{W}x{H}"
+        frame = grab_rect(sct, rect)
+        found = detect_both(frame)
+        tpl = capture_templates(frame, self.cfg, key)   # imagens do HUD desta resolução (o HUD já foi validado)
+        if tpl:
+            self.templates = tpl
+        save_profile(self.cfg, key, frame, found)
+        self.log(f"Imagens de calibração de {key} geradas em calibracao\\{key}.")
+
+    def apply_geometry(self, found, frame):
+        H, W = frame.shape[:2]
+        key = f"{W}x{H}"
+        c = self.cfg
+        self.backup = {"ref_h": c["ref_h"], "life": copy.deepcopy(c["life"]), "mana": copy.deepcopy(c["mana"]),
+                       "templates": self.templates}
+        c["ref_h"], c["roi_mode"] = H, "client"
+        for kind, r in found.items():
+            sx = W if kind == "mana" else 0
+            x1, y1, x2, y2 = r["roi"]
+            c[kind]["roi"] = [x1 - sx, y1 - H, x2 - sx, y2 - H]
+            px1, py1, px2, py2 = r["patch"]
+            c[kind]["patch"] = [px1 - sx, py1 - H, px2 - sx, py2 - H]
+            c[kind]["full_rows"] = r["full_rows"]
+        tpl = capture_templates(frame, c, key)
+        if tpl:
+            self.templates = tpl
+        save_profile(c, key, frame, found)
+        self.profile_key, self.want_profile = key, False
+        self.cfg_changed = True
+        self.verify_at = time.time() + 12
+
+    def run_adjust(self, sct, rect, mode):
+        """mode: 'manual' (botão), 'first' (primeira execução/migração) ou 'probe' (reconhecimento falhou).
+        Retorna True se ajustou."""
+        left, top, W, H = rect
+        notify = mode != "probe"
+        frame = grab_rect(sct, rect)
+        first = detect_both(frame)
+        if first is None:
+            if notify:
+                self.set_toast("fail", "Não encontrei os orbes de vida e mana.\n"
+                                       "Deixe a tela do personagem visível (sem janelas abertas por cima).", 7)
+                self.log("Ajuste: orbes não encontrados.")
+            return False
+        if mode == "probe" and self.same_geometry(first, W, H):
+            return False  # a geometria está certa: a falha é outra coisa (janela por cima etc.)
+        self.set_toast("run", "Ajustando o reconhecimento da tela do jogo...\nAguarde alguns segundos.", 30)
+        self.log(f"Ajustando o reconhecimento da tela ({W}x{H})... aguarde.")
+        samples = [(first, frame)]
+        for _ in range(3):
+            time.sleep(0.4)
+            f2 = grab_rect(sct, rect)
+            r2 = detect_both(f2)
+            if r2 is None:
+                break
+            samples.append((r2, f2))
+        if len(samples) < 3 or not self.stable(samples, H):
+            self.set_toast("fail", "Não consegui estabilizar o reconhecimento.\n"
+                                   "Deixe o personagem parado, sem janelas abertas, e tente de novo.", 7)
+            self.log("Ajuste: leitura instável; vou tentar de novo se necessário.")
+            return False
+        self.apply_geometry(samples[-1][0], samples[-1][1])
+        got = samples[-1][0]
+        self.refine = not (got["life"]["exact"] and got["mana"]["exact"])
+        if self.refine:
+            self.log("Dica: com vida e mana cheias o ajuste fica ainda mais preciso (refino automático).")
+        self.set_toast("done", "Ajuste concluído! Reconhecimento da tela pronto.", 4)
+        self.log(f"Ajuste concluído para {W}x{H}: orbes e HUD reconhecidos.")
+        return True
 
     def run(self):
         below = {"life": 0, "mana": 0}
         last_use = {"life": 0.0, "mana": 0.0}
-        last_pick = last_hwnd = 0.0
-        zero_since = None
+        last_hwnd = last_pick = last_rect_t = last_adj = last_probe = 0.0
+        probe_gap = 5.0
+        rect = None
+        mon_idx = 1
+        fail_since = None
         hud_streak = 0
         hud_prev = True
-        mon_idx = 1
+        adj_attempts = 0
+        last_prof_save = last_refine = 0.0
         err_logged = False
         with mss.mss() as sct:
             while not self.stop_ev.is_set():
@@ -477,7 +1030,8 @@ class Bot(threading.Thread):
                     self.state["focused"] = focused
 
                     # economia: só captura a tela se o bot vai agir ou se a interface/HUD precisa dos valores
-                    if not ((self.armed and focused) or self.need_display or self.req_detect.is_set()):
+                    if not ((self.armed and focused) or self.need_display or self.req_adjust.is_set()
+                            or self.force_adjust):
                         below["life"] = below["mana"] = 0
                         time.sleep(0.15)
                         continue
@@ -487,27 +1041,64 @@ class Bot(threading.Thread):
                         self.state["monitor"] = mon_idx
                         last_pick = t
                     mon = sct.monitors[mon_idx]
+                    if rect is None or t - last_rect_t > 0.25:
+                        rect = client_rect(self.hwnd, mon)
+                        last_rect_t = t
+                        self.state["rect"] = rect
+                    left, top, W, H = rect
 
-                    if self.req_detect.is_set():
-                        self.req_detect.clear()
-                        self.do_detect(sct, mon)
+                    # resolução/tamanho da janela mudou? carrega a calibração dessa resolução (se já existir)
+                    key = f"{W}x{H}"
+                    if key != self.profile_key:
+                        if self.pending_key != key:
+                            self.pending_key, self.pending_since = key, t
+                        if self.profile_key is None or t - self.pending_since >= 1.5:
+                            self.switch_profile(key)
+                            self.pending_key = None
+                    else:
+                        self.pending_key = None
 
+                    # ajuste pedido pelo usuário, ou automático na 1ª execução / config antiga
+                    if self.req_adjust.is_set():
+                        self.req_adjust.clear()
+                        self.force_adjust = False
+                        self.run_adjust(sct, rect, "manual")
+                        rect = None
+                        continue
+                    if self.force_adjust and self.state["game_found"] and t - last_adj >= 6:
+                        last_adj, adj_attempts = t, adj_attempts + 1
+                        ok = self.run_adjust(sct, rect, "first")
+                        if ok or adj_attempts >= 8:
+                            self.force_adjust = False
+                            if not ok:
+                                self.log("Desisti do ajuste automático inicial; use Calibração > Ajustar.")
+                        rect = None
+                        continue
+
+                    # leitura dos orbes (recortes relativos à área do jogo)
                     pct = {}
                     for kind in ("life", "mana"):
-                        roi, full = scaled_roi(cfg, kind, mon)
-                        pct[kind] = min(100.0, fill_rows(grab_roi(sct, mon, roi), kind) / full * 100.0)
+                        X1, Y1, X2, Y2 = box_in_frame(cfg[kind]["roi"], kind, W, H, cfg["ref_h"])
+                        rows = fill_rows(grab_rect(sct, (left + X1, top + Y1, X2 - X1, Y2 - Y1)), kind)
+                        s = H / float(cfg["ref_h"])
+                        full = max(1.0, cfg[kind]["full_rows"] * s)
+                        if rows > full * 1.03 and hud_prev:  # aprende a altura real do orbe cheio
+                            cfg[kind]["full_rows"] = int(rows / s)
+                            self.cfg_changed = self.profile_dirty = True
+                            full = rows
+                        pct[kind] = min(100.0, rows / full * 100.0)
 
                     # os orbes estão visíveis? (compara trechos fixos do HUD com o modelo gravado)
                     if cfg.get("hud_check", True):
                         if not self.templates and pct["life"] > 1.0 and pct["mana"] > 1.0:
-                            self.templates = capture_templates(np.array(sct.grab(mon)))
+                            self.templates = capture_templates(grab_rect(sct, rect), cfg, self.profile_key or key)
                             if self.templates:
                                 self.log("Modelo do HUD gravado automaticamente.")
                         seen = bool(self.templates)
                         if seen:
                             for kind in ("life", "mana"):
-                                x1, y1, x2, y2 = hud_box(kind, mon["width"], mon["height"])
-                                v = patch_vec(grab_roi(sct, mon, [x1, y1, x2, y2]))
+                                X1, Y1, X2, Y2 = box_in_frame(cfg[kind]["patch"], kind, W, H, cfg["ref_h"])
+                                v = patch_vec(grab_rect(sct, (left + X1, top + Y1, X2 - X1, Y2 - Y1)))
                                 if v is None or corr(v, self.templates[kind]) < cfg.get("hud_corr_min", 0.6):
                                     seen = False
                                     break
@@ -521,17 +1112,52 @@ class Bot(threading.Thread):
                         hud_prev = hud_ok
                     dead = hud_ok and pct["life"] <= 1.0 and pct["mana"] > 1.0
 
-                    # aviso de recorte errado: nada lido nos dois orbes por 3 s com o jogo em foco
-                    if hud_ok and focused and pct["life"] <= 1.0 and pct["mana"] <= 1.0:
-                        zero_since = zero_since or t
-                        warn = "Orbes não encontrados - use 'Auto-detectar orbes'" if t - zero_since > 3 else ""
+                    # reconhecimento falhando? tenta achar os orbes em outro lugar e se ajusta sozinho
+                    bad = (not hud_ok) or (pct["life"] <= 1.0 and pct["mana"] <= 1.0)
+                    if bad:
+                        fail_since = fail_since or t
+                        if t - fail_since >= 3 and t - last_probe >= probe_gap:
+                            last_probe = t
+                            probe_gap = min(30.0, probe_gap * 1.5)
+                            if self.run_adjust(sct, rect, "probe"):
+                                probe_gap, fail_since, rect = 5.0, None, None
+                                continue
                     else:
-                        zero_since, warn = None, ""
-                    self.state.update(life=pct["life"], mana=pct["mana"], dead=dead, warn=warn, hud_ok=hud_ok)
+                        fail_since, probe_gap = None, 5.0
+                    if self.refine and hud_ok and t - last_refine > 10:   # refino quando os orbes estiverem cheios
+                        last_refine = t
+                        fr = grab_rect(sct, rect)
+                        r = detect_both(fr)
+                        if r and r["life"]["exact"] and r["mana"]["exact"]:
+                            self.refine = False
+                            if not self.same_geometry(r, W, H) and self.run_adjust(sct, rect, "probe"):
+                                rect = None
+                                continue
+                    if self.want_profile and hud_ok and pct["life"] > 1.0 and pct["mana"] > 1.0:
+                        self.make_profile(sct, rect)
+                    if self.profile_dirty and t - last_prof_save > 30:
+                        self.profile_dirty, last_prof_save = False, t
+                        save_profile(cfg, self.profile_key or key)
+                    if self.verify_at and t >= self.verify_at:   # o ajuste recente não resolveu? desfaz
+                        self.verify_at = 0.0
+                        # só desfaz se os orbes seguem lendo 0% com o HUD visível (não por causa de janela aberta)
+                        if hud_ok and pct["life"] <= 1.0 and pct["mana"] <= 1.0 and self.backup:
+                            b = self.backup
+                            cfg["ref_h"] = b["ref_h"]
+                            cfg["life"].update(b["life"])
+                            cfg["mana"].update(b["mana"])
+                            self.templates = b["templates"]
+                            self.cfg_changed = True
+                            save_profile(cfg, self.profile_key or key)
+                            self.log("O ajuste não melhorou a leitura; voltei à calibração anterior.")
+                    self.state.update(life=pct["life"], mana=pct["mana"], dead=dead, hud_ok=hud_ok,
+                                      bad_for=(t - fail_since) if fail_since else 0.0)
 
+                    # nunca usa poção se não reconhece os orbes (os dois lendo 0%): evita apertar teclas à toa
+                    recognized = not (pct["life"] <= 1.0 and pct["mana"] <= 1.0)
                     for kind in ("life", "mana"):
                         c = cfg[kind]
-                        if not (self.armed and focused and hud_ok and not dead) or pct[kind] >= c["threshold"]:
+                        if not (self.armed and focused and hud_ok and recognized and not dead) or pct[kind] >= c["threshold"]:
                             below[kind] = 0
                             continue
                         below[kind] += 1
@@ -544,6 +1170,7 @@ class Bot(threading.Thread):
                     active = self.armed and focused
                     time.sleep((cfg["poll_ms"] if active else max(self.idle_ms, 50)) / 1000.0)
                 except Exception as e:  # não derruba o bot por um erro de captura
+                    rect = None
                     if not err_logged:
                         self.log(f"Erro na leitura: {e}")
                         err_logged = True
@@ -574,16 +1201,9 @@ class Overlay:
         self.dot.pack(side="left", padx=(6, 2))
         self.txt = tk.Label(w, text="", bg=self.BG, fg="#eeeeee", font=("Segoe UI", 9), anchor="w")
         self.txt.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self.font = tkfont.Font(font=self.txt.cget("font"))
+        self.font = tkfont.Font(font=self.txt.cget("font")) if tkfont else None
         w.update_idletasks()
-        try:  # não rouba cliques nem foco: a barra de título continua funcionando
-            u = ctypes.windll.user32
-            wid = w.winfo_id()
-            h = u.GetParent(wid) or wid
-            ex = u.GetWindowLongW(h, -20)
-            u.SetWindowLongW(h, -20, ex | 0x80000 | 0x20 | 0x80 | 0x08000000)
-        except Exception:
-            pass
+        make_click_through(w)
         self.win = w
 
     def hide(self):
@@ -619,6 +1239,9 @@ class Overlay:
         return True
 
     def fit(self, text, px):
+        if self.font is None:  # sem tkinter.font: estimativa por caracteres
+            n = max(8, int(px / 7))
+            return text if len(text) <= n else text[:n - 1] + "\u2026"
         if self.font.measure(text) <= px:
             return text
         lo, hi = 0, len(text)
@@ -673,6 +1296,69 @@ class Overlay:
             self.shown = True
 
 
+class Toast:
+    """Aviso grande no topo da área do jogo (ex.: 'Ajustando o reconhecimento... aguarde')."""
+    COLORS = {"run": ("#ffb300", "#1b1b1b"), "done": ("#2e7d32", "#ffffff"), "fail": ("#c62828", "#ffffff")}
+
+    def __init__(self, app):
+        self.app = app
+        self.win = None
+        self.shown = False
+        self.sig = None
+
+    def ensure(self):
+        if self.win is not None:
+            return
+        w = tk.Toplevel(self.app.root)
+        w.withdraw()
+        w.overrideredirect(True)
+        w.attributes("-topmost", True)
+        self.lbl = tk.Label(w, text="", font=("Segoe UI", 12, "bold"), padx=18, pady=10, justify="center")
+        self.lbl.pack()
+        w.update_idletasks()
+        make_click_through(w)
+        self.win = w
+
+    def hide(self):
+        if self.win is not None and self.shown:
+            self.win.withdraw()
+            self.shown = False
+
+    def destroy(self):
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+        self.win, self.shown = None, False
+
+    def update(self):
+        tz = self.app.bot.toast
+        if not tz or time.time() > tz["until"]:
+            self.hide()
+            return
+        self.ensure()
+        bg, fg = self.COLORS.get(tz["kind"], self.COLORS["run"])
+        rect = self.app.bot.state.get("rect")
+        sig = (tz["kind"], tz["text"], rect)
+        if sig != self.sig:
+            wrap = int((rect[2] if rect else self.app.root.winfo_screenwidth()) * 0.6)
+            self.lbl.config(text=tz["text"], bg=bg, fg=fg, wraplength=max(300, wrap))
+            self.win.configure(bg=bg)
+            self.win.update_idletasks()
+            w, h = self.lbl.winfo_reqwidth(), self.lbl.winfo_reqheight()
+            if rect:
+                x, y = rect[0] + (rect[2] - w) // 2, rect[1] + int(rect[3] * 0.06)
+            else:
+                x, y = (self.app.root.winfo_screenwidth() - w) // 2, 60
+            self.win.geometry(f"+{max(0, x)}+{max(0, y)}")
+            self.sig = sig
+        if not self.shown:
+            self.win.deiconify()
+            self.win.attributes("-topmost", True)
+            self.shown = True
+
+
 # ====================================================================== interface
 MENUS = [("pocoes", "Poções"), ("auto", "Automação"), ("perf", "Desempenho"), ("hud", "HUD e janelas"),
          ("calib", "Calibração"), ("log", "Log"), ("sys", "Sistema / atualização")]
@@ -681,10 +1367,12 @@ MENUS = [("pocoes", "Poções"), ("auto", "Automação"), ("perf", "Desempenho")
 class App:
     def __init__(self, root):
         self.root = root
-        self.cfg = load_cfg()
+        self.cfg, needs_adjust = load_cfg()
         first_run = not os.path.exists(CFG_PATH)
         self.bot = Bot(self.cfg)
+        self.bot.force_adjust = first_run or needs_adjust
         self.overlay = Overlay(self)
+        self.toast = Toast(self)
         self.loading = True
         self.dirty = False
         self.prev_toggle = False
@@ -713,9 +1401,8 @@ class App:
         self.load_vars()
         self.loading = False
         self.bot.start()
-        if first_run:
-            self.bot.log("Primeira execução: detectando orbes...")
-            root.after(1500, self.bot.req_detect.set)
+        if self.bot.force_adjust:
+            self.bot.log("Reconhecimento da tela será ajustado automaticamente quando o jogo estiver visível.")
         if self.cfg.get("auto_start"):
             self.set_armed(True)
         root.bind("<Unmap>", self.on_unmap)
@@ -937,12 +1624,16 @@ class App:
                   foreground="#666").grid(row=5, column=0, columnspan=2, padx=6, pady=(6, 0), sticky="w")
 
     def menu_calib(self, f):
-        ttk.Button(f, text="Auto-detectar orbes", width=28, command=self.detect).grid(row=0, column=0, padx=6, pady=4)
-        ttk.Button(f, text="Pré-visualizar recortes", width=28, command=self.preview).grid(row=1, column=0, padx=6, pady=4)
-        ttk.Button(f, text="Restaurar padrões", width=28, command=self.reset).grid(row=2, column=0, padx=6, pady=4)
-        ttk.Label(f, text="Para a detecção mais precisa, use com vida e mana cheias\n"
-                          "e sem janelas abertas por cima do HUD do jogo.",
-                  foreground="#666").grid(row=3, column=0, padx=6, pady=(6, 0))
+        ttk.Button(f, text="Ajustar reconhecimento automaticamente", width=38, command=self.detect).grid(
+            row=0, column=0, padx=6, pady=4)
+        ttk.Button(f, text="Pré-visualizar recortes", width=38, command=self.preview).grid(row=1, column=0, padx=6, pady=4)
+        ttk.Button(f, text="Abrir pasta de calibração (imagens)", width=38, command=self.open_cal).grid(
+            row=2, column=0, padx=6, pady=4)
+        ttk.Button(f, text="Restaurar padrões", width=38, command=self.reset).grid(row=3, column=0, padx=6, pady=4)
+        ttk.Label(f, text="Cada resolução ganha a sua própria calibração e imagens, geradas neste computador.\n"
+                          "O programa se ajusta sozinho (janela, borderless ou tela cheia, qualquer escala\n"
+                          "da interface). Para o melhor resultado: personagem parado, sem janelas abertas.",
+                  foreground="#666").grid(row=4, column=0, padx=6, pady=(6, 0))
 
     def menu_log(self, f):
         box = tk.Text(f, height=14, width=70, state="disabled", bg="#1b1b1b", fg="#ddd", font=("Consolas", 9))
@@ -962,7 +1653,7 @@ class App:
             row=0, column=0, columnspan=2, sticky="w", padx=6, pady=4)
         ttk.Button(f, text="Verificar atualizações agora", command=self.check_updates).grid(
             row=1, column=0, columnspan=2, sticky="w", padx=6, pady=4)
-        ttk.Checkbutton(f, text="Verificar atualizações ao iniciar (pede confirmação)", variable=self.v["upd_auto"],
+        ttk.Checkbutton(f, text="Verificar atualizações ao iniciar", variable=self.v["upd_auto"],
                         command=self.save_upd).grid(row=2, column=0, columnspan=2, sticky="w", padx=6, pady=3)
         ttk.Label(f, text="Fonte das atualizações\n(link raw do GitHub ou pasta)").grid(row=3, column=0, sticky="w", padx=6)
         e = ttk.Entry(f, width=48, textvariable=self.v["upd_src"])
@@ -972,7 +1663,7 @@ class App:
         bt = ttk.Frame(f)
         bt.grid(row=4, column=0, columnspan=2, pady=(8, 0))
         ttk.Button(bt, text="Reiniciar programa", command=self.restart_app).grid(row=0, column=0, padx=4)
-        ttk.Button(bt, text="Abrir pasta de dados", command=self.open_data).grid(row=0, column=1, padx=4)
+        ttk.Button(bt, text="Abrir pasta do programa", command=self.open_data).grid(row=0, column=1, padx=4)
 
     # ---------------------------------------------------------------- ações
     def set_armed(self, on):
@@ -988,15 +1679,20 @@ class App:
         self.set_armed(not self.bot.armed)
 
     def detect(self):
-        self.bot.log("Detectando orbes...")
-        self.bot.req_detect.set()
+        self.bot.log("Ajuste manual do reconhecimento da tela pedido.")
+        self.bot.req_adjust.set()
 
     def reset(self):
         self.cfg.clear()
         self.cfg.update(copy.deepcopy(DEFAULT))
+        if self.bot.profile_key:
+            shutil.rmtree(profile_dir(self.bot.profile_key), ignore_errors=True)
+        self.bot.templates = {}
+        self.bot.profile_key = None
         self.load_vars()
         self.dirty = True
-        self.bot.log("Padrões restaurados (use 'Auto-detectar orbes' se os recortes não baterem).")
+        self.bot.force_adjust = True
+        self.bot.log("Padrões restaurados; o reconhecimento será ajustado automaticamente.")
 
     def clear_log(self):
         self.log_lines.clear()
@@ -1008,7 +1704,16 @@ class App:
 
     def open_data(self):
         try:
-            os.startfile(DATA_DIR)  # type: ignore[attr-defined]
+            os.startfile(HOME)  # type: ignore[attr-defined]
+        except Exception as e:
+            self.bot.log(f"Não consegui abrir a pasta: {e}")
+
+    def open_cal(self):
+        d = profile_dir(self.bot.profile_key) if self.bot.profile_key else CAL_DIR
+        if not os.path.isdir(d):
+            d = CAL_DIR
+        try:
+            os.startfile(d)  # type: ignore[attr-defined]
         except Exception as e:
             self.bot.log(f"Não consegui abrir a pasta: {e}")
 
@@ -1017,22 +1722,22 @@ class App:
             with mss.mss() as s:
                 idx = self.bot.state["monitor"]
                 mon = s.monitors[idx if idx < len(s.monitors) else 1]
-                y0 = int(mon["height"] * 0.70)
-                shot = s.grab({"left": mon["left"], "top": mon["top"] + y0,
-                               "width": mon["width"], "height": mon["height"] - y0})
+                left, top, W, H = client_rect(self.bot.hwnd, mon)
+                y0 = int(H * 0.65)
+                shot = s.grab({"left": left, "top": top + y0, "width": W, "height": H - y0})
                 png = mss.tools.to_png(shot.rgb, shot.size)
-            top = tk.Toplevel(self.root)
-            top.title("Pré-visualização dos recortes (ciano = vida, verde = mana)")
-            k = 2
+            win = tk.Toplevel(self.root)
+            win.title("Pré-visualização (ciano = vida, verde = mana, amarelo = trecho do HUD)")
+            k = max(1, round(W / 960.0))
             img = tk.PhotoImage(data=base64.b64encode(png)).subsample(k, k)
             self.preview_img = img
-            cv = tk.Canvas(top, width=img.width(), height=img.height(), highlightthickness=0)
+            cv = tk.Canvas(win, width=img.width(), height=img.height(), highlightthickness=0)
             cv.pack()
             cv.create_image(0, 0, anchor="nw", image=img)
             for kind, color in (("life", "#00ffff"), ("mana", "#00ff00")):
-                roi, _ = scaled_roi(self.cfg, kind, mon)
-                x1, y1, x2, y2 = roi
-                cv.create_rectangle(x1 / k, (y1 - y0) / k, x2 / k, (y2 - y0) / k, outline=color, width=2)
+                for key, col in (("roi", color), ("patch", "#ffeb3b")):
+                    x1, y1, x2, y2 = box_in_frame(self.cfg[kind][key], kind, W, H, self.cfg["ref_h"])
+                    cv.create_rectangle(x1 / k, (y1 - y0) / k, x2 / k, (y2 - y0) / k, outline=col, width=2)
         except Exception as e:
             self.bot.log(f"Erro na pré-visualização: {e}")
 
@@ -1066,12 +1771,14 @@ class App:
             self.bot.log(f"Falha ao procurar atualização: {payload}")
             messagebox.showwarning("Atualização", f"Não consegui verificar atualizações:\n{payload}")
             return
-        remote, cur, new = payload, version_of(open(SELF_PATH, encoding="utf-8").read()), version_of(payload)
+        with open(SELF_PATH, "r", encoding="utf-8") as f:
+            cur = version_of(f.read())
+        remote, new = payload, version_of(payload)
         if new <= cur:
             self.bot.log(f"Já está na versão mais recente ({vstr(cur)}).")
             messagebox.showinfo("Atualização", f"Você já está na versão mais recente ({vstr(cur)}).")
             return
-        if api_of(remote) > LAUNCHER_API:
+        if api_of(remote) > RUNNING_API:
             messagebox.showinfo("Atualização", f"A versão {vstr(new)} precisa de um executável novo.\n"
                                                "Rode o build_exe.bat de novo e substitua o .exe.")
             return
@@ -1084,6 +1791,9 @@ class App:
             compile(remote, "poe2_autopotion_gui.py", "exec")
             with open(SELF_PATH, "r", encoding="utf-8") as f:
                 old = f.read()
+            with open(os.path.join(BACKUP_DIR, f"poe2_autopotion_gui_{vstr(cur)}.py"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(old)
+            _prune(BACKUP_DIR, "poe2_autopotion_gui_", 3)
             with open(SELF_PATH + ".bak", "w", encoding="utf-8", newline="\n") as f:
                 f.write(old)
             with open(SELF_PATH + ".tmp", "w", encoding="utf-8", newline="\n") as f:
@@ -1108,24 +1818,9 @@ class App:
         self.shutdown()
 
     # ---------------------------------------------------------------- bandeja do sistema
-    def make_icon(self, color):
-        from PIL import Image, ImageDraw
-        im = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-        d = ImageDraw.Draw(im)
-        d.ellipse((4, 4, 60, 60), fill=color, outline=(255, 255, 255, 255), width=3)
-        return im
-
-    def tray_color(self):
-        return (67, 160, 71, 255) if self.bot.armed else (158, 158, 158, 255)
-
     def refresh_tray(self):
-        if self.tray is None:
-            return
-        try:
-            self.tray.icon = self.make_icon(self.tray_color())
-            self.tray.title = f"Auto Potion PoE2 - {'LIGADO' if self.bot.armed else 'desligado'}"
-        except Exception:
-            pass
+        if self.tray is not None:
+            self.tray.set_armed(self.bot.armed)
 
     def on_unmap(self, e):
         if e.widget is self.root:
@@ -1140,20 +1835,14 @@ class App:
 
     def to_tray(self):
         try:
-            import pystray
-            q = self.tray_q
-            menu = pystray.Menu(
-                pystray.MenuItem("Abrir", lambda i, it: q.put("open"), default=True),
-                pystray.MenuItem(lambda it: "Desligar bot" if self.bot.armed else "Ligar bot",
-                                 lambda i, it: q.put("toggle")),
-                pystray.MenuItem("Sair", lambda i, it: q.put("quit")))
-            self.tray = pystray.Icon("PoE2AutoPotion", self.make_icon(self.tray_color()),
-                                     f"Auto Potion PoE2 - {'LIGADO' if self.bot.armed else 'desligado'}", menu)
-            self.tray.run_detached()
-        except Exception as e:
-            self.tray = None
-            self.bot.log(f"Bandeja indisponível ({e}); fica minimizado na barra de tarefas.")
+            tray = WinTray(self.tray_q.put, lambda: self.bot.armed)
+            ok = tray.start()
+        except Exception:
+            ok = False
+        if not ok:
+            self.bot.log("Bandeja indisponível; o programa fica minimizado na barra de tarefas.")
             return
+        self.tray = tray
         self.root.withdraw()
         self.in_tray = True
         self.bot.log("Na bandeja do sistema (consumo mínimo).")
@@ -1161,10 +1850,7 @@ class App:
 
     def from_tray(self):
         if self.tray is not None:
-            try:
-                self.tray.stop()
-            except Exception:
-                pass
+            self.tray.stop()
             self.tray = None
         self.in_tray = False
         self.root.deiconify()
@@ -1179,15 +1865,18 @@ class App:
     def status_info(self):
         """(texto longo, texto curto para o HUD, cor)"""
         st, cfg = self.bot.state, self.cfg
+        tz = self.bot.toast
+        if tz and tz["kind"] == "run" and time.time() < tz["until"]:
+            return "Ajustando o reconhecimento da tela do jogo - aguarde...", "AJUSTANDO", "#42a5f5"
         if not self.bot.armed:
             return "Desligado", "DESLIGADO", "#9e9e9e"
-        if st["warn"]:
-            return st["warn"], "ORBES?", "#ef5350"
         if not st["game_found"] and cfg["require_focus"]:
             return "Ligado - PoE2 não encontrado", "SEM JOGO", "#ffb300"
         if not st["focused"]:
             return "Ligado - aguardando o PoE2 em foco", "AGUARDANDO", "#ffb300"
         if not st["hud_ok"]:
+            if st["bad_for"] > 15:
+                return "HUD não reconhecido - veja Calibração > Ajustar", "HUD?", "#ef5350"
             return "HUD oculto (janela aberta) - pausado", "PAUSADO (janela)", "#ffb300"
         if st["dead"]:
             return "Personagem morto - pausado", "MORTO", "#ffb300"
@@ -1208,6 +1897,7 @@ class App:
         if not new:
             return
         self.log_lines.extend(new)
+        append_log(new)
         self.last_log = new[-1][10:].strip()
         if self.logbox is not None:
             try:
@@ -1242,9 +1932,13 @@ class App:
             visible = bool(self.root.winfo_viewable())
             floats_open = any(w.winfo_exists() for w in self.floats.values())
             overlay_want = bool(self.cfg.get("hud_overlay", True) and self.bot.state["game_found"])
-            period = 3 if visible else (6 if overlay_want else 20)
+            tz = self.bot.toast
+            toast_active = bool(tz and time.time() < tz["until"])
+            if toast_active:
+                self.bot.need_display = True
+            period = 3 if (visible or toast_active) else (6 if overlay_want else 20)
             if self.tick % period == 0:
-                self.bot.need_display = visible or floats_open or overlay_want
+                self.bot.need_display = visible or floats_open or overlay_want or toast_active
                 self.bot.idle_ms = self.cfg["idle_poll_ms"] if (visible or floats_open) else max(400, self.cfg["idle_poll_ms"])
                 self.drain_log()
                 if visible:
@@ -1254,6 +1948,7 @@ class App:
                     self.status.config(text=self.status_info()[0])
                     n = self.bot.counts
                     self.counter.config(text=f"Poções usadas: vida {n['life']} | mana {n['mana']}")
+                self.toast.update()
                 if overlay_want or self.overlay.shown:
                     self.overlay.update()
                 else:
@@ -1282,11 +1977,9 @@ class App:
         self.bot.stop_ev.set()
         save_cfg(self.cfg)
         if self.tray is not None:
-            try:
-                self.tray.stop()
-            except Exception:
-                pass
+            self.tray.stop()
         self.overlay.destroy()
+        self.toast.destroy()
         self.root.destroy()
 
     def on_close(self):
@@ -1317,6 +2010,9 @@ def main():
     global _MUTEX
     enable_dpi_awareness()
     setup_winapi()
+    ensure_readme()
+    migrate_legacy()
+    backup_config()
     _MUTEX = acquire_single_instance(8.0 if os.environ.get("POE2AP_RESTART") else 0.0)
     if _MUTEX is None:
         r = tk.Tk()
