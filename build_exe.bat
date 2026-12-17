@@ -5,6 +5,7 @@ REM Gera dist\PoE2AutoPotion.exe (rode na mesma pasta de launcher.py e poe2_auto
 
 if not exist launcher.py (echo Falta o launcher.py nesta pasta. & goto :erro)
 if not exist poe2_autopotion_gui.py (echo Falta o poe2_autopotion_gui.py nesta pasta. & goto :erro)
+if not exist poe2ap\version.py (echo Falta a pasta poe2ap nesta pasta. & goto :erro)
 
 set PY=
 for %%C in (py python python3) do (
@@ -18,8 +19,8 @@ if not defined PY (
 )
 echo Usando: %PY%
 
-%PY% -m pip install --upgrade pyinstaller mss numpy pystray pillow || goto :erro
-%PY% -m PyInstaller --noconfirm --clean --onefile --noconsole --name PoE2AutoPotion --add-data "poe2_autopotion_gui.py;." --collect-submodules mss --collect-submodules pystray launcher.py || goto :erro
+%PY% -m pip install --upgrade pyinstaller mss numpy || goto :erro
+%PY% -m PyInstaller --noconfirm --clean --onefile --noconsole --name PoE2AutoPotion --add-data "poe2_autopotion_gui.py;." --add-data "poe2ap;poe2ap" --collect-submodules mss launcher.py || goto :erro
 if not exist dist\PoE2AutoPotion.exe goto :erro
 
 echo.

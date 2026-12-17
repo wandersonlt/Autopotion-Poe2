@@ -169,9 +169,32 @@ def fetch_remote(source):
     return read(os.path.join(source, SCRIPT_NAME))
 
 
+def bundled_dir():
+    return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+
 def bundled_path():
-    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base, SCRIPT_NAME)
+    return os.path.join(bundled_dir(), SCRIPT_NAME)
+
+
+def pkg_version(folder):
+    t = read(os.path.join(folder, "version.py"))
+    m = re.search(r'__version__\s*=\s*"([\d.]+)"', t or "")
+    return tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
+
+
+def install_bundled_pkg():
+    """Copia a pasta poe2ap embutida no .exe (para a 1ª execução funcionar mesmo sem internet)."""
+    src, dst = os.path.join(bundled_dir(), "poe2ap"), os.path.join(APP_DIR, "poe2ap")
+    if not os.path.isdir(src):
+        return
+    if os.path.isdir(dst) and pkg_version(src) <= pkg_version(dst):
+        return
+    if os.path.isdir(dst):
+        shutil.rmtree(dst + ".prev", ignore_errors=True)
+        os.replace(dst, dst + ".prev")
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))
+    log(f"Pacote embutido instalado: {'.'.join(map(str, pkg_version(dst)))}")
 
 
 def migrate_legacy():
@@ -202,6 +225,10 @@ def prepare():
         cached = bundled
         log(f"Versão embutida instalada: {'.'.join(map(str, version_of(bundled)))}")
 
+    try:
+        install_bundled_pkg()
+    except Exception as e:
+        log(f"Falha ao instalar o pacote embutido: {e}")
     cfg = load_update_cfg()
     src = (cfg.get("update_source") or "").strip()
     if not (src and cfg.get("auto_update", True)):

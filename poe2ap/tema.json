@@ -1,0 +1,83 @@
+{
+  "_comentario": "TEMA VISUAL (equivale ao CSS). Cores em #RRGGBB. Para personalizar sem mexer neste arquivo, crie config\\tema.json na pasta do programa com apenas as chaves que quiser mudar.",
+  "nome": "Bronze e Obsidiana (PoE2)",
+
+  "cores": {
+    "fundo":            "#0d0b09",
+    "painel":           "#16120e",
+    "painel_alt":       "#1f1912",
+    "campo":            "#090705",
+    "borda":            "#4a3a22",
+    "borda_forte":      "#8c6a32",
+    "dourado":          "#c8a35a",
+    "dourado_claro":    "#e8d298",
+    "titulo":           "#e2b866",
+    "texto":            "#d9c9a3",
+    "texto_suave":      "#8f8264",
+    "selecao":          "#5a4527",
+
+    "botao":            "#2a2118",
+    "botao_hover":      "#3b2d1c",
+    "botao_pressionado":"#5a4527",
+    "botao_ligar":      "#2c5a33",
+    "botao_ligar_hover":"#37703f",
+    "botao_desligar":   "#7d2020",
+    "botao_desligar_hover": "#9a2929",
+
+    "vida":             "#b3262a",
+    "vida_brilho":      "#e24b4d",
+    "mana":             "#2a5fc2",
+    "mana_brilho":      "#6a99f2",
+
+    "ativo":            "#4caf50",
+    "aviso":            "#e0a82e",
+    "erro":             "#d9453a",
+    "info":             "#4aa3df",
+    "desligado":        "#7a7466"
+  },
+
+  "fontes": {
+    "titulo":        ["Palatino Linotype", 20, "bold"],
+    "subtitulo":     ["Palatino Linotype", 10, "bold"],
+    "secao":         ["Palatino Linotype", 10, "bold"],
+    "texto":         ["Segoe UI", 10],
+    "pequena":       ["Segoe UI", 9],
+    "status":        ["Segoe UI", 10, "bold"],
+    "botao":         ["Segoe UI", 10],
+    "botao_grande":  ["Palatino Linotype", 14, "bold"],
+    "mono":          ["Consolas", 9]
+  },
+
+  "janela": {
+    "preenchimento": 12,
+    "largura_botao_principal": 26,
+    "largura_botao_menu": 21,
+    "largura_medidor": 270,
+    "altura_medidor": 20,
+    "largura_descricao_menu": 430
+  },
+
+  "hud": {
+    "_comentario": "HUD sobre a barra de título do jogo. 'formato' aceita {status} {vida} {mana} {log}.",
+    "fonte":            ["Segoe UI", 9, "bold"],
+    "fundo":            "#0d0b09",
+    "borda":            "#8c6a32",
+    "texto":            "#e8d298",
+    "formato":          "{status}  |  HP {vida}%   MP {mana}%{log}",
+    "separador_log":    "  |  ",
+    "largura_max":      720,
+    "inicio_x":         130,
+    "reserva_direita":  150,
+    "altura_sem_titulo": 22
+  },
+
+  "aviso": {
+    "_comentario": "Aviso grande no topo do jogo ('Ajustando... aguarde'). Cada estado: [cor de fundo, cor do texto] (nome de cor ou #hex).",
+    "fonte":           ["Palatino Linotype", 12, "bold"],
+    "posicao_y":       0.06,
+    "largura_texto":   0.6,
+    "executando":      ["aviso", "fundo"],
+    "concluido":       ["botao_ligar", "dourado_claro"],
+    "falha":           ["botao_desligar", "dourado_claro"]
+  }
+}

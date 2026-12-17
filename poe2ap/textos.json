@@ -1,0 +1,127 @@
+{
+  "_comentario": "TODOS os textos visíveis do programa (títulos, descrições, botões, avisos). Edite aqui para mudar a escrita; {chaves} são preenchidas pelo programa.",
+
+  "app": {
+    "titulo": "AUTO POTION",
+    "subtitulo": "Path of Exile 2  ·  poções automáticas por leitura de tela",
+    "janela": "Auto Potion PoE2  v{versao}",
+    "dica": "Minimizar envia o programa para a bandeja (consumo mínimo)."
+  },
+
+  "principal": {
+    "ligar": "LIGAR",
+    "desligar": "DESLIGAR",
+    "medidores": "LEITURA EM TEMPO REAL",
+    "vida": "Vida",
+    "mana": "Mana",
+    "contador": "Poções usadas   vida {vida}  ·  mana {mana}",
+    "ajustes": "AJUSTES"
+  },
+
+  "status": {
+    "desligado":    {"longo": "Desligado",                                         "curto": "DESLIGADO",       "cor": "desligado"},
+    "ajustando":    {"longo": "Ajustando o reconhecimento da tela do jogo - aguarde...", "curto": "AJUSTANDO",  "cor": "info"},
+    "sem_jogo":     {"longo": "Ligado - PoE2 não encontrado",                      "curto": "SEM JOGO",        "cor": "aviso"},
+    "aguardando":   {"longo": "Ligado - aguardando o PoE2 em foco",                "curto": "AGUARDANDO",      "cor": "aviso"},
+    "hud_oculto":   {"longo": "HUD oculto (janela aberta) - poções pausadas",      "curto": "PAUSADO (janela)","cor": "aviso"},
+    "hud_perdido":  {"longo": "HUD não reconhecido - veja Calibração > Ajustar",   "curto": "HUD?",            "cor": "erro"},
+    "morto":        {"longo": "Personagem morto - pausado",                        "curto": "MORTO",           "cor": "aviso"},
+    "ativo":        {"longo": "ATIVO - monitorando",                               "curto": "ATIVO",           "cor": "ativo"}
+  },
+
+  "ordem_menus": ["pocoes", "auto", "perf", "hud", "calib", "log", "sys"],
+
+  "menus": {
+    "pocoes": {
+      "botao": "Poções",
+      "titulo": "Poções",
+      "descricao": "Escolha em que porcentagem de vida e de mana cada poção é usada, qual tecla apertar e o intervalo mínimo entre dois usos.",
+      "vida": "Vida",
+      "mana": "Mana",
+      "usar_abaixo": "Usar abaixo de (%)",
+      "tecla": "Tecla",
+      "intervalo": "Intervalo (s)"
+    },
+    "auto": {
+      "botao": "Automação",
+      "titulo": "Automação",
+      "descricao": "Regras de segurança e comportamento: quando o programa pode agir, em qual monitor procurar o jogo e qual tecla liga ou desliga o robô.",
+      "focus": "Só agir com o PoE2 em foco (recomendado)",
+      "hud": "Pausar se os orbes não estiverem visíveis (janelas abertas)",
+      "auto_start": "Ligar o robô ao abrir o programa",
+      "topmost": "Manter a janela principal sempre no topo",
+      "monitor": "Monitor do jogo",
+      "monitor_auto": "Automático (onde o jogo está)",
+      "tecla": "Tecla liga/desliga"
+    },
+    "perf": {
+      "botao": "Desempenho",
+      "titulo": "Desempenho",
+      "descricao": "Equilíbrio entre rapidez de reação e uso do computador. Fora do jogo, sem HUD nem janelas abertas, o programa nem captura a tela.",
+      "poll": "Leitura com o jogo em foco (ms)",
+      "idle": "Leitura em segundo plano (ms)",
+      "confirm": "Confirmações antes de apertar",
+      "dica": "Valores menores reagem mais rápido; maiores gastam menos CPU."
+    },
+    "hud": {
+      "botao": "HUD e janelas",
+      "titulo": "HUD e janelas",
+      "descricao": "A faixa de status sobre a barra de título do jogo (modo janela), o comportamento das caixas de menu e da bandeja, e o tema visual.",
+      "ov": "Mostrar o HUD sobre a barra de título do jogo",
+      "ovlog": "Mostrar o último evento do log no HUD",
+      "float": "Manter as caixas de menu sempre no topo",
+      "tray": "Minimizar envia para a bandeja do sistema",
+      "alpha": "Opacidade do HUD (%)",
+      "recarregar": "Recarregar tema agora",
+      "abrir_tema": "Abrir pasta do tema",
+      "nota": "Cores, fontes e formato do HUD ficam em tema.json (veja o LEIA-ME). Com caixas abertas, minimizar mantém a janela na barra de tarefas."
+    },
+    "calib": {
+      "botao": "Calibração",
+      "titulo": "Calibração",
+      "descricao": "O programa aprende onde ficam os orbes em cada resolução, neste computador. Use os botões abaixo se mudar a escala da interface do jogo.",
+      "ajustar": "Ajustar reconhecimento automaticamente",
+      "previa": "Pré-visualizar recortes",
+      "pasta": "Abrir pasta de calibração (imagens)",
+      "restaurar": "Restaurar padrões",
+      "nota": "Para o melhor resultado: personagem parado, vida e mana cheias, sem janelas abertas."
+    },
+    "log": {
+      "botao": "Registro (log)",
+      "titulo": "Registro de eventos",
+      "descricao": "O que o programa está fazendo: poções usadas, ajustes de calibração, avisos e erros. Também é gravado em logs\\app.log.",
+      "limpar": "Limpar"
+    },
+    "sys": {
+      "botao": "Sistema e atualização",
+      "titulo": "Sistema e atualização",
+      "descricao": "Versão instalada, busca de atualizações e atalhos para as pastas do programa.",
+      "versao": "Versão instalada: {versao}",
+      "verificar": "Verificar atualizações agora",
+      "auto_update": "Verificar atualizações ao iniciar (pede confirmação)",
+      "fonte": "Fonte das atualizações\n(link raw do GitHub ou pasta)",
+      "reiniciar": "Reiniciar programa",
+      "abrir_pasta": "Abrir pasta do programa"
+    }
+  },
+
+  "atualizacao": {
+    "titulo": "Atualização",
+    "sem_fonte": "Preencha a fonte das atualizações (link raw do GitHub ou pasta).",
+    "procurando": "Procurando atualizações...",
+    "ja_atualizado": "Você já está na versão mais recente ({versao}).",
+    "disponivel": "Nova versão {nova} disponível (atual {atual}).\n\nBaixar e instalar agora? O programa vai reiniciar.",
+    "adiada": "Atualização adiada.",
+    "instalando": "Atualizado para {nova}. Reiniciando...",
+    "precisa_exe": "A versão {nova} precisa de um executável novo.\nRode o build_exe.bat de novo e substitua o .exe.",
+    "falha": "Não consegui verificar atualizações:\n{erro}",
+    "falha_instalar": "Não consegui instalar:\n{erro}"
+  },
+
+  "avisos": {
+    "ajustando": "Ajustando o reconhecimento da tela do jogo...\nAguarde alguns segundos.",
+    "concluido": "Ajuste concluído! Reconhecimento da tela pronto.",
+    "nao_achei": "Não encontrei os orbes de vida e mana.\nDeixe a tela do personagem visível (sem janelas abertas por cima).",
+    "instavel": "Não consegui estabilizar o reconhecimento.\nDeixe o personagem parado, sem janelas abertas, e tente de novo."
+  }
+}

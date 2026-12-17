@@ -1,0 +1,21 @@
+{
+  "version": "2.0.0",
+  "min_api": 1,
+  "files": {
+    "poe2ap/__init__.py": "08760eea6025aabf4c08388030fb965bc4419e1f176e3454d9363f40b6fd2773",
+    "poe2ap/app.py": "7ada5c8b60985802240013a56243a4c02a85a58c1ac7066e753bf8e6b4dca154",
+    "poe2ap/bot.py": "1f16b3807bfd09fa25004ef779d0aceb3364f68315c3807b2b3b9299884c1533",
+    "poe2ap/config.py": "81536909a8ffb553c8f5b841490ecf8c59d5ae24bedec70f21154e6197d25b75",
+    "poe2ap/overlay.py": "73367afd02b6df5efb9ff54e2c235ef460a255cbc6be27fdfd28258c7cbc01f7",
+    "poe2ap/paths.py": "62e4094a030cbf5918827d01e359616a4d03b3e0b4bd9bc6a0630f073634bbc4",
+    "poe2ap/tema.json": "f723df637853fe162287a47cd7d71c34b809d46a5e06f39f39d5dae5dfdeef59",
+    "poe2ap/textos.json": "b46ceaaa02c677fdf9bc4c18876aee35d5bb4b8a02acb9accf6c0758eea6b7b3",
+    "poe2ap/textos.py": "f5da50634c500239f9e4404e7fba970fbde6c9bc9c1a7328a236a67b36520219",
+    "poe2ap/theme.py": "cc587d23d69ddf78ee73b3236043a06102f4064082bdff0a4ec0dc9f104333e4",
+    "poe2ap/tray.py": "d0faf39fe81106efc374d16936d7e0ba73e5131b00affcb3bcc8b20d0a22ed03",
+    "poe2ap/ui.py": "a813a8a66db669ac08f962d91a19562151efe3949407f8a68cbf3eec7f99d8c6",
+    "poe2ap/version.py": "ffb3a541d6d590ae2369dd022dda48d20ad3fb31006feaa01661f9985cc35e20",
+    "poe2ap/vision.py": "56f239b18a24cc01edae89a1e43451ea9a7d2cf9565ed99570792825edffb514",
+    "poe2ap/winapi.py": "aa5a2d9057cd7ee52824b14bc57eaced2cbb3f791b9341303fe5aa73d73f91d1"
+  }
+}
